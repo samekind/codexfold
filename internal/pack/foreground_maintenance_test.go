@@ -226,3 +226,59 @@ func TestPackGCProvesAgainWhenAManifestChangesMidPass(t *testing.T) {
 		t.Fatalf("surviving-storage proofs = %d, want 2 after a manifest changed", *runs)
 	}
 }
+
+// Removing an old generation drops a hard link to the pack files it shares with
+// CURRENT, which moves their change time. That must not void the shared proof,
+// while any write to their bytes must.
+func TestSurvivalStampIgnoresLinkCountButNotContent(t *testing.T) {
+	root := t.TempDir()
+	generations := buildGenerations(t, root, 1)
+	current := generations[0]
+	previousWindow := storage.MetadataSettleWindow
+	storage.MetadataSettleWindow = 0
+	t.Cleanup(func() { storage.MetadataSettleWindow = previousWindow })
+	entries, err := os.ReadDir(filepath.Join(root, "packs", current))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var packFile string
+	for _, entry := range entries {
+		if filepath.Ext(entry.Name()) == ".pack" {
+			packFile = filepath.Join(root, "packs", current, entry.Name())
+		}
+	}
+	if packFile == "" {
+		t.Fatal("generation has no pack file")
+	}
+	stamp := func() string {
+		t.Helper()
+		value, _, err := survivalStamp(context.Background(), root, current, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	before := stamp()
+	link := filepath.Join(t.TempDir(), "shared.pack")
+	if err := os.Link(packFile, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if after := stamp(); after != before {
+		t.Fatal("a hard link coming and going changed the surviving-storage stamp")
+	}
+	file, err := os.OpenFile(packFile, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	_, writeErr := file.Write([]byte{0})
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if after := stamp(); after == before {
+		t.Fatal("a write to a current pack file left the surviving-storage stamp unchanged")
+	}
+}

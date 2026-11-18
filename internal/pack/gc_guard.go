@@ -256,7 +256,7 @@ func (g *generationRemovalGuard) revalidateSurvivingStorage(ctx context.Context)
 		return errors.New("pending pack publication appeared during deletion proof")
 	}
 	readAt := time.Now()
-	stamp, infos, err := survivalStamp(ctx, g.storeDir, current)
+	stamp, settled, err := survivalStamp(ctx, g.storeDir, current, readAt)
 	if err != nil {
 		return fmt.Errorf("stamp surviving storage: %w", err)
 	}
@@ -266,7 +266,7 @@ func (g *generationRemovalGuard) revalidateSurvivingStorage(ctx context.Context)
 	if err := proveSurvivingStorage(ctx, g.storeDir, g.reader); err != nil {
 		return err
 	}
-	after, _, err := survivalStamp(ctx, g.storeDir, current)
+	after, _, err := survivalStamp(ctx, g.storeDir, current, readAt)
 	if err != nil {
 		return fmt.Errorf("stamp surviving storage: %w", err)
 	}
@@ -275,7 +275,7 @@ func (g *generationRemovalGuard) revalidateSurvivingStorage(ctx context.Context)
 	}
 	// A change inside one clock tick leaves no trace in the stamp, so only a
 	// settled stamp may stand in for a later proof.
-	if storage.MetadataSettled(readAt, infos...) {
+	if settled {
 		g.survival.remember(stamp)
 	}
 	return nil
@@ -529,18 +529,38 @@ func (g *generationRemovalGuard) Close() error {
 // CURRENT, every manifest file, the managed references and the current pack's
 // files. Loose objects are content-addressed and only ever deleted once the
 // current pack is proven to hold them, so they need no stamp of their own.
-func survivalStamp(ctx context.Context, storeDir string, current string) (string, []os.FileInfo, error) {
+//
+// Settled reports whether every stamped time lies far enough before readAt
+// that a later write could not share its clock tick.
+func survivalStamp(ctx context.Context, storeDir string, current string, readAt time.Time) (string, bool, error) {
 	hash := sha256.New()
-	var infos []os.FileInfo
+	var changed []os.FileInfo
+	settled := true
 	fmt.Fprintf(hash, "current %s\n", current)
 	stampFile := func(path string) error {
 		info, err := os.Lstat(path)
 		if err != nil {
 			return err
 		}
-		infos = append(infos, info)
+		changed = append(changed, info)
 		change, _ := storage.FileChangeTime(info)
 		fmt.Fprintf(hash, "%s %d %d %v\n", path, info.Size(), info.ModTime().UnixNano(), change)
+		return nil
+	}
+	// A published pack file is never rewritten, but it is hard-linked into
+	// the generations before and after it. Removing one of those generations
+	// drops a link and moves the file's change time, which says nothing about
+	// its bytes, and stamping it made every removal void the shared proof.
+	// Size and modification time still move with any write to its content.
+	stampPackFile := func(path string) error {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if !info.ModTime().Before(readAt.Add(-storage.MetadataSettleWindow)) {
+			settled = false
+		}
+		fmt.Fprintf(hash, "pack %s %d %d\n", path, info.Size(), info.ModTime().UnixNano())
 		return nil
 	}
 	err := fold.WalkManifestPaths(storeDir, func(path string) error {
@@ -550,31 +570,31 @@ func survivalStamp(ctx context.Context, storeDir string, current string) (string
 		return stampFile(path)
 	})
 	if err != nil {
-		return "", nil, err
+		return "", false, err
 	}
 	references, err := storage.ManagedSessionReferences(ctx, storeDir)
 	if err != nil {
-		return "", nil, err
+		return "", false, err
 	}
 	sort.Slice(references, func(i, j int) bool { return references[i].SessionID < references[j].SessionID })
 	for _, reference := range references {
 		fmt.Fprintf(hash, "managed %s %s %s %d %s\n", reference.SessionID, reference.ManifestPath, reference.ManifestSHA256, reference.BaseBytes, reference.BaseSHA256)
 		if err := stampFile(reference.ManifestPath); err != nil {
-			return "", nil, err
+			return "", false, err
 		}
 	}
 	generation := filepath.Join(storeDir, "packs", current)
 	entries, err := os.ReadDir(generation)
 	if err != nil {
-		return "", nil, err
+		return "", false, err
 	}
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
-		if err := stampFile(filepath.Join(generation, entry.Name())); err != nil {
-			return "", nil, err
+		if err := stampPackFile(filepath.Join(generation, entry.Name())); err != nil {
+			return "", false, err
 		}
 	}
-	return hex.EncodeToString(hash.Sum(nil)), infos, nil
+	return hex.EncodeToString(hash.Sum(nil)), settled && storage.MetadataSettled(readAt, changed...), nil
 }
