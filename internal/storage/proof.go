@@ -462,6 +462,9 @@ func FileMetadataUnchanged(a, b os.FileInfo) bool {
 	return os.SameFile(a, b) && a.Mode() == b.Mode() && a.Size() == b.Size() && a.ModTime() == b.ModTime() && sameChangeTime(a, b)
 }
 
+// FileChangeTime returns a file's inode change time where the platform has one.
+func FileChangeTime(info os.FileInfo) (any, bool) { return fileChangeTime(info) }
+
 func fileChangeTime(info os.FileInfo) (any, bool) {
 	x := reflect.ValueOf(info.Sys())
 	if x.Kind() != reflect.Pointer || x.IsNil() {

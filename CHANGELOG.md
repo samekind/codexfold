@@ -57,6 +57,18 @@ pre-1.0, so a minor version may contain compatibility changes.
 
 ### Fixed
 
+- Old pack generations are removed while Codex has folded threads open. Removal
+  waited until no folded session had a reader or writer. Codex keeps the
+  threads it shows open, so that point rarely came. Each enrollment cycle still
+  published a generation with about 0.55 GB of its own indexes and recovery
+  archive. On a real machine, 26 superseded generations, 15.6 GB, built up in
+  two days and filled the disk, and folding stopped for want of space.
+  Removal now relies on generation leases: a session's resolver holds the
+  generation it reads until it closes, and a leased generation is never
+  removed. The proof that every manifest reads back from loose objects and the
+  current pack still runs. It now runs once per pass while CURRENT, the
+  manifests and the managed references are unchanged, instead of twice for
+  every generation removed.
 - Foreground session opens can ask registered background maintenance to yield
   and retry without bypassing writer locks. Copy-on-write budget checks reuse
   a shared inventory instead of scanning the store while holding file locks;

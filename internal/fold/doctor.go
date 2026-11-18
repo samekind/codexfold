@@ -104,6 +104,11 @@ func DoctorWithOptions(ctx context.Context, storeDir string, options DoctorOptio
 	return result, nil
 }
 
+// WalkManifestPaths visits every manifest file in the store.
+func WalkManifestPaths(storeDir string, visit func(path string) error) error {
+	return walkManifestPaths(storeDir, visit)
+}
+
 func walkManifestPaths(storeDir string, visit func(path string) error) error {
 	manifestDir := filepath.Join(storeDir, "manifests")
 	err := filepath.WalkDir(manifestDir, func(path string, entry os.DirEntry, walkErr error) error {

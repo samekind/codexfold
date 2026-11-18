@@ -132,10 +132,8 @@ var runEnrollmentStorageGC = func(ctx context.Context, store string) (storage.St
 		StoreDir: store, Apply: true,
 		// Old packs are retained only by live leases or failed recovery proof,
 		// not an unconditional second full copy of the compressed store.
-		KeepPackGenerations: 1,
-		AuthorizePackGenerationRemoval: func(ctx context.Context, candidate storage.GCCandidate) (storage.PackGenerationRemovalGuard, error) {
-			return pack.AuthorizeGenerationRemoval(ctx, store, candidate)
-		},
+		KeepPackGenerations:            1,
+		AuthorizePackGenerationRemoval: pack.NewGenerationRemovalAuthorizer(store),
 	})
 }
 

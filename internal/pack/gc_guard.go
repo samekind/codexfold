@@ -2,13 +2,17 @@ package pack
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/samekind/codexfold/internal/fold"
 	"github.com/samekind/codexfold/internal/storage"
@@ -23,13 +27,43 @@ type generationRemovalGuard struct {
 	storeDir   string
 	storeID    string
 	current    string
-	managed    *storage.ManagedSessionDeletionGuard
 	objectLock *storage.OperationLock
 	resolver   *Resolver
 	reader     survivingObjectReader
 	candidate  storage.GCCandidate
 	proof      storage.ExactRemovalProof
+	survival   *survivalProof
 }
+
+// survivalProof remembers the store state that the last full surviving-storage
+// proof covered. That proof does not depend on which old generation is being
+// removed, only on CURRENT, the manifests and the managed references, so every
+// candidate of one collection pass can share it while those are unchanged.
+type survivalProof struct {
+	mu    sync.Mutex
+	stamp string
+}
+
+func (p *survivalProof) covers(stamp string) bool {
+	if p == nil || stamp == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.stamp == stamp
+}
+
+func (p *survivalProof) remember(stamp string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.stamp = stamp
+	p.mu.Unlock()
+}
+
+// survivalProofRuns counts full surviving-storage proofs, for tests.
+var survivalProofRuns func()
 
 func (r survivingObjectReader) OpenObject(ctx context.Context, ref fold.ObjectRef) (io.ReadCloser, error) {
 	if r.loose.HasObject(ref) {
@@ -43,9 +77,31 @@ func (r survivingObjectReader) HasObject(ref fold.ObjectRef) bool {
 }
 
 // AuthorizeGenerationRemoval proves that live manifests remain fully
-// reconstructable from loose objects and the current pack while holding every
-// writer and object mutation lock through the caller's deletion.
-func AuthorizeGenerationRemoval(ctx context.Context, storeDir string, candidate storage.GCCandidate) (result storage.PackGenerationRemovalGuard, runErr error) {
+// reconstructable from loose objects and the current pack while holding the
+// object mutation lock through the caller's deletion.
+func AuthorizeGenerationRemoval(ctx context.Context, storeDir string, candidate storage.GCCandidate) (storage.PackGenerationRemovalGuard, error) {
+	return authorizeGenerationRemoval(ctx, storeDir, candidate, nil)
+}
+
+// NewGenerationRemovalAuthorizer authorizes the candidates of one collection
+// pass, sharing a single surviving-storage proof among them while the store it
+// covers stays unchanged. Each candidate still gets its own ownership, lease
+// and exact-content checks.
+//
+// Removal does not wait for managed sessions to go idle. Every reader of a
+// pack, a managed session included, opens CURRENT through a resolver that
+// holds a lease on that generation until it closes, and a leased generation is
+// never a candidate. Waiting for every session instead meant an old generation
+// was never removed while Codex kept any folded thread open, and each
+// enrollment cycle left another one behind.
+func NewGenerationRemovalAuthorizer(storeDir string) func(context.Context, storage.GCCandidate) (storage.PackGenerationRemovalGuard, error) {
+	proof := &survivalProof{}
+	return func(ctx context.Context, candidate storage.GCCandidate) (storage.PackGenerationRemovalGuard, error) {
+		return authorizeGenerationRemoval(ctx, storeDir, candidate, proof)
+	}
+}
+
+func authorizeGenerationRemoval(ctx context.Context, storeDir string, candidate storage.GCCandidate, survival *survivalProof) (result storage.PackGenerationRemovalGuard, runErr error) {
 	if candidate.Kind != storage.CandidatePackGeneration {
 		return nil, errors.New("pack-generation authorization requires a pack candidate")
 	}
@@ -63,53 +119,39 @@ func AuthorizeGenerationRemoval(ctx context.Context, storeDir string, candidate 
 		return nil, err
 	}
 
-	managed, err := storage.AcquireManagedSessionDeletionGuard(ctx, storeDir)
-	if err != nil {
-		return nil, fmt.Errorf("lock managed sessions before pack cleanup: %w", err)
-	}
-	ctx = managed.Context()
-	defer func() { runErr = managed.YieldError(runErr) }()
 	objectLock, err := storage.AcquireOperationLock(storeDir, "objects")
 	if err != nil {
-		_ = managed.Close()
 		return nil, fmt.Errorf("lock object store before pack cleanup: %w", err)
 	}
 	current, err := CurrentGeneration(storeDir)
 	if err != nil {
 		_ = objectLock.Close()
-		_ = managed.Close()
 		return nil, fmt.Errorf("read current pack before cleanup: %w", err)
 	}
 	if filepath.Base(candidate.Path) == current {
 		_ = objectLock.Close()
-		_ = managed.Close()
 		return nil, errors.New("current pack generation cannot be removed")
 	}
 	storeIdentity, err := readPackStoreIdentity(expectedRoot)
 	if err != nil {
 		_ = objectLock.Close()
-		_ = managed.Close()
 		return nil, fmt.Errorf("read durable pack store identity before cleanup: %w", err)
 	}
 	head, currentMarker, err := readPublicationHead(expectedRoot)
 	if err != nil {
 		_ = objectLock.Close()
-		_ = managed.Close()
 		return nil, fmt.Errorf("read pack publication head before cleanup: %w", err)
 	}
 	if head.Generation != current {
 		_ = objectLock.Close()
-		_ = managed.Close()
 		return nil, fmt.Errorf("pack publication head %s differs from CURRENT %s", head.Generation, current)
 	}
 	if head.StoreID != storeIdentity.StoreID || currentMarker.StoreID != storeIdentity.StoreID {
 		_ = objectLock.Close()
-		_ = managed.Close()
 		return nil, errors.New("authoritative pack publication is not bound to the durable store identity")
 	}
 	if _, found, err := findPublishedSuccessor(expectedRoot, head); err != nil || found {
 		_ = objectLock.Close()
-		_ = managed.Close()
 		if err != nil {
 			return nil, fmt.Errorf("inspect pending pack publication before cleanup: %w", err)
 		}
@@ -118,12 +160,12 @@ func AuthorizeGenerationRemoval(ctx context.Context, storeDir string, candidate 
 	resolver, err := openGeneration(filepath.Join(expectedRoot, current), 0, false)
 	if err != nil {
 		_ = objectLock.Close()
-		_ = managed.Close()
 		return nil, fmt.Errorf("open surviving current pack: %w", err)
 	}
 	guard := &generationRemovalGuard{
-		storeDir: storeDir, storeID: storeIdentity.StoreID, current: current, managed: managed, objectLock: objectLock, resolver: resolver,
+		storeDir: storeDir, storeID: storeIdentity.StoreID, current: current, objectLock: objectLock, resolver: resolver,
 		reader: survivingObjectReader{loose: fold.NewObjectStore(storeDir), packed: resolver}, candidate: candidate,
+		survival: survival,
 	}
 	if err := validatePackGenerationRemovalOwnership(ctx, candidate, guard.storeID); err != nil {
 		return nil, errors.Join(err, guard.Close())
@@ -138,12 +180,10 @@ func AuthorizeGenerationRemoval(ctx context.Context, storeDir string, candidate 
 	return guard, nil
 }
 
-func (g *generationRemovalGuard) Revalidate(ctx context.Context) (runErr error) {
-	if g == nil || g.managed == nil {
+func (g *generationRemovalGuard) Revalidate(ctx context.Context) error {
+	if g == nil || g.objectLock == nil {
 		return errors.New("pack-generation removal guard is closed")
 	}
-	ctx = g.managed.Context()
-	defer func() { runErr = g.managed.YieldError(runErr) }()
 	if err := g.revalidateSurvivingStorage(ctx); err != nil {
 		return err
 	}
@@ -160,12 +200,10 @@ func (g *generationRemovalGuard) Revalidate(ctx context.Context) (runErr error) 
 	return nil
 }
 
-func (g *generationRemovalGuard) RevalidateStaged(ctx context.Context, candidate storage.GCCandidate) (runErr error) {
-	if g == nil || g.managed == nil {
+func (g *generationRemovalGuard) RevalidateStaged(ctx context.Context, candidate storage.GCCandidate) error {
+	if g == nil || g.objectLock == nil {
 		return errors.New("pack-generation removal guard is closed")
 	}
-	ctx = g.managed.Context()
-	defer func() { runErr = g.managed.YieldError(runErr) }()
 	if err := g.revalidateSurvivingStorage(ctx); err != nil {
 		return err
 	}
@@ -183,7 +221,7 @@ func (g *generationRemovalGuard) RevalidateStaged(ctx context.Context, candidate
 }
 
 func (g *generationRemovalGuard) revalidateSurvivingStorage(ctx context.Context) error {
-	if g == nil || g.managed == nil || g.objectLock == nil || g.resolver == nil {
+	if g == nil || g.objectLock == nil || g.resolver == nil {
 		return errors.New("pack-generation removal guard is closed")
 	}
 	current, err := CurrentGeneration(g.storeDir)
@@ -217,17 +255,50 @@ func (g *generationRemovalGuard) revalidateSurvivingStorage(ctx context.Context)
 		}
 		return errors.New("pending pack publication appeared during deletion proof")
 	}
-	references, err := g.managed.Refresh(ctx, g.storeDir)
+	readAt := time.Now()
+	stamp, infos, err := survivalStamp(ctx, g.storeDir, current)
 	if err != nil {
+		return fmt.Errorf("stamp surviving storage: %w", err)
+	}
+	if g.survival.covers(stamp) {
+		return nil
+	}
+	if err := proveSurvivingStorage(ctx, g.storeDir, g.reader); err != nil {
 		return err
 	}
-	report, err := fold.DoctorWithOptions(ctx, g.storeDir, fold.DoctorOptions{Reader: g.reader})
+	after, _, err := survivalStamp(ctx, g.storeDir, current)
+	if err != nil {
+		return fmt.Errorf("stamp surviving storage: %w", err)
+	}
+	if after != stamp {
+		return errors.New("manifests or the current pack changed during the surviving-storage proof")
+	}
+	// A change inside one clock tick leaves no trace in the stamp, so only a
+	// settled stamp may stand in for a later proof.
+	if storage.MetadataSettled(readAt, infos...) {
+		g.survival.remember(stamp)
+	}
+	return nil
+}
+
+// proveSurvivingStorage reads back every manifest, and every managed session's
+// exact manifest, from loose objects and the current pack alone.
+func proveSurvivingStorage(ctx context.Context, storeDir string, reader survivingObjectReader) error {
+	if survivalProofRuns != nil {
+		survivalProofRuns()
+	}
+	references, err := storage.ManagedSessionReferences(ctx, storeDir)
+	if err != nil {
+		return fmt.Errorf("load managed session references: %w", err)
+	}
+	report, err := fold.DoctorWithOptions(ctx, storeDir, fold.DoctorOptions{Reader: reader})
 	if err != nil {
 		return fmt.Errorf("verify surviving manifest bytes: %w", err)
 	}
 	if report.IssueCount != 0 || report.VerifiedManifestCount != report.ManifestCount {
 		return fmt.Errorf("surviving storage cannot reconstruct %d of %d manifest(s)", report.ManifestCount-report.VerifiedManifestCount, report.ManifestCount)
 	}
+	manifestsRoot := filepath.Join(filepath.Clean(storeDir), "manifests") + string(filepath.Separator)
 	for _, reference := range references {
 		if err := storage.ValidateManagedSessionReference(reference); err != nil {
 			return fmt.Errorf("verify exact managed manifest %s: %w", reference.SessionID, err)
@@ -239,7 +310,12 @@ func (g *generationRemovalGuard) revalidateSurvivingStorage(ctx context.Context)
 		if manifest.Session.ID != reference.SessionID || manifest.Source.Bytes != reference.BaseBytes || manifest.Source.SHA256 != reference.BaseSHA256 {
 			return fmt.Errorf("managed manifest %s changed during pack cleanup proof", reference.SessionID)
 		}
-		if err := fold.VerifyManifest(ctx, g.reader, manifest); err != nil {
+		// The doctor above already read back every manifest under manifests/,
+		// and the stamp taken after the proof catches a file that changed since.
+		if strings.HasPrefix(filepath.Clean(reference.ManifestPath), manifestsRoot) {
+			continue
+		}
+		if err := fold.VerifyManifest(ctx, reader, manifest); err != nil {
 			return fmt.Errorf("reconstruct managed manifest %s without candidate pack: %w", reference.SessionID, err)
 		}
 	}
@@ -437,7 +513,7 @@ func (g *generationRemovalGuard) Close() error {
 	if g == nil {
 		return nil
 	}
-	var resolverErr, objectErr, managedErr error
+	var resolverErr, objectErr error
 	if g.resolver != nil {
 		resolverErr = g.resolver.Close()
 		g.resolver = nil
@@ -446,9 +522,59 @@ func (g *generationRemovalGuard) Close() error {
 		objectErr = g.objectLock.Close()
 		g.objectLock = nil
 	}
-	if g.managed != nil {
-		managedErr = g.managed.Close()
-		g.managed = nil
+	return errors.Join(resolverErr, objectErr)
+}
+
+// survivalStamp fingerprints what the surviving-storage proof depends on:
+// CURRENT, every manifest file, the managed references and the current pack's
+// files. Loose objects are content-addressed and only ever deleted once the
+// current pack is proven to hold them, so they need no stamp of their own.
+func survivalStamp(ctx context.Context, storeDir string, current string) (string, []os.FileInfo, error) {
+	hash := sha256.New()
+	var infos []os.FileInfo
+	fmt.Fprintf(hash, "current %s\n", current)
+	stampFile := func(path string) error {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		infos = append(infos, info)
+		change, _ := storage.FileChangeTime(info)
+		fmt.Fprintf(hash, "%s %d %d %v\n", path, info.Size(), info.ModTime().UnixNano(), change)
+		return nil
 	}
-	return errors.Join(resolverErr, objectErr, managedErr)
+	err := fold.WalkManifestPaths(storeDir, func(path string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return stampFile(path)
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	references, err := storage.ManagedSessionReferences(ctx, storeDir)
+	if err != nil {
+		return "", nil, err
+	}
+	sort.Slice(references, func(i, j int) bool { return references[i].SessionID < references[j].SessionID })
+	for _, reference := range references {
+		fmt.Fprintf(hash, "managed %s %s %s %d %s\n", reference.SessionID, reference.ManifestPath, reference.ManifestSHA256, reference.BaseBytes, reference.BaseSHA256)
+		if err := stampFile(reference.ManifestPath); err != nil {
+			return "", nil, err
+		}
+	}
+	generation := filepath.Join(storeDir, "packs", current)
+	entries, err := os.ReadDir(generation)
+	if err != nil {
+		return "", nil, err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if err := stampFile(filepath.Join(generation, entry.Name())); err != nil {
+			return "", nil, err
+		}
+	}
+	return hex.EncodeToString(hash.Sum(nil)), infos, nil
 }
