@@ -59,6 +59,14 @@ func dataReleased(info os.FileInfo) bool {
 	return allocatedBytes(info) <= metadataAllocation(info)
 }
 
+// hasHoles reports whether some of a file's data blocks are released. A
+// conversion can leave extents allocated (APFS kept 580 KiB of one 56 MB
+// file), so a converted file is recognized by its holes, not by having none
+// of its blocks left; a restored or never-folded Codex .zst has no holes.
+func hasHoles(info os.FileInfo) bool {
+	return allocatedBytes(info) < info.Size()
+}
+
 // ChangedAfter reports whether the file's metadata changed after t.
 func ChangedAfter(info os.FileInfo, t time.Time) bool { return changeTime(info).After(t) }
 

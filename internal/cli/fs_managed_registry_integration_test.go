@@ -135,7 +135,7 @@ func TestManagedReloadFinalPublicationDoesNotResurrectConcurrentRetirement(t *te
 	if err := removeManagedSessionRegistryEntryIfPresent(store, "session"); err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := publishManagedSessionRegistryAtFinalFence(store, map[string]uint64{"session": 4}, nil)
+	snapshot, err := publishManagedSessionRegistryAtFinalFence(store, map[string]uint64{"session": 4}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +157,7 @@ func TestManagedReloadFinalPublicationDefersToConcurrentExplicitDeletion(t *test
 		t.Fatal(err)
 	}
 	known := map[string]uint64{fixture.sessionID: state.Generation}
-	snapshot, err := publishManagedSessionRegistryAtFinalFence(fixture.store, known, nil)
+	snapshot, err := publishManagedSessionRegistryAtFinalFence(fixture.store, known, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +215,7 @@ func TestManagedReloadPublishesRecoveredGeneration(t *testing.T) {
 	if acknowledgement.Generation != recovered.Generation || acknowledgement.Route != fixture.request.Route {
 		t.Fatalf("mount acknowledgement = %#v, want generation %d", acknowledgement, recovered.Generation)
 	}
-	snapshot, err := publishManagedSessionRegistryAtFinalFence(fixture.store, known, nil)
+	snapshot, err := publishManagedSessionRegistryAtFinalFence(fixture.store, known, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +242,7 @@ func TestRollbackCanonicalMigrationPreservesManagedOwnerAndRegistry(t *testing.T
 	if err := rollbackCanonicalMigration(fixture.nativePath, state.NativeSnapshot.Path, cause); !errors.Is(err, cause) {
 		t.Fatalf("rollback error = %v, want original cause", err)
 	}
-	snapshot, err := publishManagedSessionRegistryAtFinalFence(fixture.store, known, nil)
+	snapshot, err := publishManagedSessionRegistryAtFinalFence(fixture.store, known, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -442,4 +442,59 @@ func publishManagedRegistryAsRestartedReload(
 		t.Fatal(err)
 	}
 	return published
+}
+
+func TestManagedReloadFinalPublicationDropsAnUnpublishedEnrollment(t *testing.T) {
+	store := newManagedSessionRegistryStore(t)
+	if err := os.Mkdir(filepath.Join(store, "fs", "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A reload registered the prepared state of a reservation; the enrollment
+	// was then set aside before it was published, so the state and the name
+	// are both gone.
+	if _, err := WriteManagedSessionRegistry(store, []ManagedSessionRegistryEntry{{ID: "file-unpublished", Generation: 1}}, ManagedSessionRegistryWriteOptions{Bootstrap: true}); err != nil {
+		t.Fatal(err)
+	}
+	complete := func() mountfs.ManagedNamespaceSnapshot {
+		return mountfs.ManagedNamespaceSnapshot{Complete: true, Routes: map[string]string{}}
+	}
+	snapshot, err := publishManagedSessionRegistryAtFinalFence(store, map[string]uint64{}, nil, complete)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Registry.Entries) != 0 || len(snapshot.Retained) != 0 {
+		t.Fatalf("unpublished enrollment stayed registered: %#v", snapshot)
+	}
+	if missing := missingManagedSessionIDs(snapshot.Retained, managedSessionIDsRetained(snapshot.States, snapshot.Issues)); len(missing) != 0 {
+		t.Fatalf("reload still reports missing state: %v", missing)
+	}
+}
+
+func TestUnnamedRegistryEntriesWithoutStateKeepsAnythingThatMayStillBeManaged(t *testing.T) {
+	registry := ManagedSessionRegistry{Version: managedSessionRegistryVersion, Entries: []ManagedSessionRegistryEntry{
+		{ID: "file-gone", Generation: 1},
+		{ID: "has-state", Generation: 2},
+		{ID: "mounted", Generation: 3},
+		{ID: "named", Generation: 4},
+		{ID: "hidden", Generation: 5},
+		{ID: "unresolved", Generation: 6},
+	}}
+	retained := map[string]struct{}{"has-state": {}}
+	known := map[string]uint64{"mounted": 3}
+	snapshot := mountfs.ManagedNamespaceSnapshot{
+		Complete:   true,
+		Routes:     map[string]string{"named": "/sessions/2026/12/09/a.jsonl", "hidden": ""},
+		Unresolved: map[string]mountfs.RouteConflict{"unresolved": {}},
+	}
+	namespace := func() mountfs.ManagedNamespaceSnapshot { return snapshot }
+	if got := unnamedRegistryEntriesWithoutState(registry, retained, known, namespace); len(got) != 1 || got[0] != "file-gone" {
+		t.Fatalf("unnamed entries = %v, want [file-gone]", got)
+	}
+	snapshot.Complete = false
+	if got := unnamedRegistryEntriesWithoutState(registry, retained, known, namespace); len(got) != 0 {
+		t.Fatalf("an incomplete namespace must not drop entries: %v", got)
+	}
+	if got := unnamedRegistryEntriesWithoutState(registry, retained, known, nil); len(got) != 0 {
+		t.Fatalf("without a canonical namespace nothing is dropped: %v", got)
+	}
 }

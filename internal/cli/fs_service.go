@@ -1845,47 +1845,17 @@ func canonicalNamespaceRoute(home string, mount string, route string) (string, e
 	return "/" + filepath.ToSlash(relative), nil
 }
 
-func canonicalSessionRoutes(home string, mount string, store string, states []vfs.SessionState, sessions []codex.Session) (map[string]string, error) {
-	managed := make(map[string]struct{}, len(states))
-	for _, state := range states {
-		managed[state.SessionID] = struct{}{}
-	}
-	routes := make(map[string]string, len(states))
-	for _, session := range sessions {
-		if _, exists := managed[session.ID]; !exists {
-			continue
-		}
-		if isGeneratedNativeFallbackPath(session.RolloutPath, store, session.ID) {
-			continue
-		}
-		route, err := canonicalNamespaceRoute(home, mount, session.RolloutPath)
-		if err != nil {
-			return nil, err
-		}
-		routes[session.ID] = route
-	}
-	names, err := mountfs.ManagedNamespaceRoutes(store)
-	if err != nil {
-		return nil, err
-	}
-	for id, route := range names {
-		if _, exists := managed[id]; exists {
-			routes[id] = route
-		}
-	}
-	return routes, nil
-}
-
-func discoverCanonicalRoutes(home string, mount string, store string, states []vfs.SessionState, load func(string) ([]codex.Session, error)) (map[string]string, error) {
-	if len(states) == 0 {
-		return map[string]string{}, nil
-	}
-	sessions, err := load(home)
-	if err != nil {
-		return nil, err
-	}
-	return canonicalSessionRoutes(home, mount, store, states, sessions)
-}
+// foldedRouteUnderContinuation keeps a folded session at the path it was folded
+// at when Codex moves the thread on to a continuation rollout.
+//
+// Compaction, editing a message, revert and fork make Codex write the thread's
+// next records into a new file, rollout-<time>-<thread>_<new>.jsonl, and point
+// rollout_path at it. Codex reads that file together with the original one, so
+// the original must stay where it is. Moving the folded session onto the new
+// path hid Codex's file behind the old history, made its open writer fail with
+// EIO, and removed the original path; Codex then reported "thread not found" and
+// "Failed to edit message".
+//
 
 func canonicalRelativeRoute(home string, route string) (string, error) {
 	if !filepath.IsAbs(home) || !filepath.IsAbs(route) {

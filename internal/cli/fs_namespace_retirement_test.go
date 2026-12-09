@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/samekind/codexfold/internal/codex"
 	"github.com/samekind/codexfold/internal/enroll"
 	"github.com/samekind/codexfold/internal/fold"
 	"github.com/samekind/codexfold/internal/mountfs"
@@ -158,14 +157,13 @@ func TestNamespaceReplacementUsesRetainedSnapshotAndLooseReader(t *testing.T) {
 		t.Fatalf("reopened replacement: n=%d err=%v", n, err)
 	}
 
-	managed := make(map[string]struct{})
-	home, mount := t.TempDir(), t.TempDir()
-	sessions := []codex.Session{{ID: "logical", RolloutPath: filepath.Join(home, "sessions", "rollout.jsonl")}}
-	if err := addNamespaceManagedSessions(store, home, mount, sessions, managed); err != nil {
+	// Enrollment scans the native tree; the replacement's path stays managed.
+	excluded, err := mountfs.EnrollmentExcludedRoutes(store)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := managed["logical"]; !ok {
-		t.Fatal("replacement lost logical enrollment identity")
+	if !excluded["/sessions/rollout.jsonl"] {
+		t.Fatalf("replacement path is not excluded from enrollment: %v", excluded)
 	}
 }
 

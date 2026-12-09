@@ -9,6 +9,12 @@ import (
 
 func ReadMarker(string) (Marker, bool, error) { return Marker{}, false, nil }
 
+func readMarkerFile(*os.File) (Marker, bool, error) { return Marker{}, false, nil }
+
+func openNoFollow(path string) (*os.File, error) { return os.OpenFile(path, os.O_RDWR, 0) }
+
+func openReadNoFollow(path string) (*os.File, error) { return os.Open(path) }
+
 func writeMarker(*os.File, Marker) error { return ErrUnsupported }
 
 func removeMarker(*os.File) error { return ErrUnsupported }

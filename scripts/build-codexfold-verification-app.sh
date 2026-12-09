@@ -20,8 +20,9 @@ FSKIT_SHORT_NAME='codexfoldverification'
 APP_DISPLAY_NAME='CodexFold Verification'
 MODULE_DISPLAY_NAME='CodexFold Verification Module'
 APP_PRODUCT_NAME='CodexFoldVerification'
-TEAM_ID='Y987FUR837'
-SIGNING_IDENTITY="${CODEXFOLD_SIGNING_IDENTITY:-Apple Development: Jingyi YU (ASR9D8X5Q4)}"
+TEAM_ID="${CODEXFOLD_TEAM_ID:-Y987FUR837}"
+# The signing identity names a person; it comes from the environment only.
+SIGNING_IDENTITY="${CODEXFOLD_SIGNING_IDENTITY:-}"
 PLIST_BUDDY=/usr/libexec/PlistBuddy
 
 usage() {
@@ -162,6 +163,7 @@ main() {
   [[ -d "$SOURCE_FSKIT" && -f "$SOURCE_FSKIT/project.yml" ]] || die "FSKit source project is unavailable"
   [[ "$(uname -s)" == Darwin ]] || die "the verification App requires macOS"
   [[ -x "$PLIST_BUDDY" ]] || die "PlistBuddy is unavailable"
+  [[ -n "$SIGNING_IDENTITY" ]] || die "set CODEXFOLD_SIGNING_IDENTITY to your Apple Development identity"
   security find-identity -v -p codesigning | grep -Fq "\"$SIGNING_IDENTITY\"" || \
     die "the signing identity is unavailable: $SIGNING_IDENTITY"
   local host_profile module_profile

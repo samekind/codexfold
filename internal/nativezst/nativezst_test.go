@@ -273,7 +273,7 @@ func TestSweepReleasesOnlyAfterTwoMissedScans(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		result, err := Sweep(context.Background(), store, scan, at)
+		result, err := Sweep(context.Background(), store, nil, scan, at)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -321,7 +321,7 @@ func TestSweepRepairsALostMarker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := Sweep(context.Background(), store, scan, time.Now().Add(2*sweepGrace))
+	result, err := Sweep(context.Background(), store, nil, scan, time.Now().Add(2*sweepGrace))
 	if err != nil || result.Repaired != 1 || result.Released != 0 {
 		t.Fatalf("repair sweep = %#v, %v", result, err)
 	}
@@ -535,5 +535,385 @@ func TestConcurrentOutOfOrderHandlesShareOneEncoder(t *testing.T) {
 	}
 	if started := streamsStarted.Load() - before; started != 1 {
 		t.Fatalf("encoders started = %d, want 1", started)
+	}
+}
+
+// A converted file that lost its marker and was renamed away from the Codex
+// name still counts as outstanding, is repaired from the journal and then
+// restores; an ordinary sparse .zst that was never folded counts as nothing.
+func TestOutstandingFindsLostMarkersAndIgnoresSparseFiles(t *testing.T) {
+	requireSupport(t)
+	store, native := fixture(t)
+	path := filepath.Join(native, "sessions", "rollout-small-0199aaaa-0000-7000-8000-000000000009.jsonl.zst")
+	original := writeCodexZst(t, path, rolloutContent(7, 60), time.Now().Add(-time.Hour))
+	sparse := filepath.Join(native, "archived_sessions", "backup.zst")
+	if err := os.MkdirAll(filepath.Dir(sparse), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if file, err := os.Create(sparse); err != nil {
+		t.Fatal(err)
+	} else if err := errors.Join(file.Truncate(1<<20), file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	empty, err := FindOutstanding(context.Background(), store, native, nil)
+	if err != nil || empty.Count() != 0 {
+		t.Fatalf("before folding = %#v, %v", empty, err)
+	}
+	source := NewSource(store, testPacks{})
+	defer source.Close()
+	prepared, err := Prepare(context.Background(), source, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Convert(store, prepared); err != nil {
+		t.Fatal(err)
+	}
+	renamed := filepath.Join(native, "sessions", "kept.bin")
+	if err := os.Rename(path, renamed); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := FindOutstanding(context.Background(), store, native, nil); err != nil || len(found.Marked) != 1 || found.Marked[0] != renamed {
+		t.Fatalf("renamed folded file = %#v, %v", found, err)
+	}
+	if err := removeTestXattr(renamed, MarkerAttribute); err != nil {
+		t.Fatal(err)
+	}
+	found, err := FindOutstanding(context.Background(), store, native, nil)
+	if err != nil || len(found.Marked) != 0 || len(found.LostMarkers) != 1 || found.LostMarkers[0] != renamed {
+		t.Fatalf("lost marker = %#v, %v", found, err)
+	}
+	if repaired, err := RepairLostMarkers(context.Background(), store, native, source); err != nil || repaired != 1 {
+		t.Fatalf("repair = %d, %v", repaired, err)
+	}
+	if err := Restore(context.Background(), source, renamed); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(renamed); err != nil || !bytes.Equal(data, original) {
+		t.Fatalf("restored bytes differ: %v", err)
+	}
+	if done, err := FindOutstanding(context.Background(), store, native, nil); err != nil || done.Count() != 0 {
+		t.Fatalf("after restore = %#v, %v", done, err)
+	}
+}
+
+func TestGateIsExclusiveAcrossHandles(t *testing.T) {
+	requireSupport(t)
+	store, _ := fixture(t)
+	held, ok, err := TryGate(store)
+	if err != nil || !ok {
+		t.Fatalf("first take = %t, %v", ok, err)
+	}
+	if _, ok, err := TryGate(store); err != nil || ok {
+		t.Fatalf("second take while held = %t, %v", ok, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if _, err := WaitGate(ctx, store); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("wait while held = %v", err)
+	}
+	released := make(chan struct{})
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_ = held.Close()
+		close(released)
+	}()
+	gate, err := WaitGate(context.Background(), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-released
+	_ = gate.Close()
+}
+
+// Partly released blocks (APFS can keep extents of a punched file) still
+// identify a converted file that lost its marker; a file renamed over its
+// path is never given that marker; an unreadable journal fails readiness.
+func TestLostMarkerEdgeCases(t *testing.T) {
+	requireSupport(t)
+	store, native := fixture(t)
+	path := filepath.Join(native, "sessions", "rollout-edge-0199aaaa-0000-7000-8000-000000000010.jsonl.zst")
+	writeCodexZst(t, path, rolloutContent(8, 400), time.Now().Add(-time.Hour))
+	source := NewSource(store, testPacks{})
+	defer source.Close()
+	prepared, err := Prepare(context.Background(), source, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Leave the first MiB allocated, as APFS sometimes keeps extents of a
+	// punched file; like a released range it reads as zeros.
+	previous := releaseFileBlocks
+	releaseFileBlocks = func(file *os.File, size int64) error {
+		if _, err := file.WriteAt(make([]byte, 1<<20), 0); err != nil {
+			return err
+		}
+		return releaseTestRange(file, 1<<20, size-(1<<20))
+	}
+	err = Convert(store, prepared)
+	releaseFileBlocks = previous
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := removeTestXattr(path, MarkerAttribute); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dataReleased(info) || !hasHoles(info) {
+		t.Skipf("filesystem did not leave a partly released file: allocated %d of %d", allocatedBytes(info), info.Size())
+	}
+	found, err := FindOutstanding(context.Background(), store, native, nil)
+	if err != nil || len(found.LostMarkers) != 1 {
+		t.Fatalf("partly released lost marker = %#v, %v", found, err)
+	}
+
+	// The scan saw the converted file at path; then another file of the same
+	// size, also sparse, is renamed over it.
+	scan, err := ScanNative(context.Background(), native)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(native, "sessions", "moved-away.zst")
+	if err := os.Rename(path, moved); err != nil {
+		t.Fatal(err)
+	}
+	if file, err := os.Create(path); err != nil {
+		t.Fatal(err)
+	} else if err := errors.Join(file.Truncate(info.Size()), file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	key, _ := ManifestKey(prepared.Marker.Manifest)
+	if outcome, err := repairMarker(context.Background(), store, nil, key, scan); err != nil || outcome != markerRepairDeferred {
+		t.Fatalf("repair onto the replacement = %v, %v", outcome, err)
+	}
+	if _, marked, _ := ReadMarker(path); marked {
+		t.Fatal("the replacement file was given the converted file's marker")
+	}
+	// The sweep, with the same stale view and its grace periods long over,
+	// must keep the manifest of a converted file it saw but could not mark.
+	sweepScan := Scan{References: map[string][]string{}, Unmarked: scan.Unmarked}
+	if _, err := Sweep(context.Background(), store, nil, sweepScan, time.Now().Add(2*sweepGrace)); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := Sweep(context.Background(), store, nil, sweepScan, time.Now().Add(4*sweepGrace)); err != nil || result.Released != 0 {
+		t.Fatalf("sweep released a manifest whose file moved = %#v, %v", result, err)
+	}
+	if _, err := os.Stat(filepath.Join(ManifestRoot(store), key+".json")); err != nil {
+		t.Fatalf("manifest gone: %v", err)
+	}
+
+	// A file that only reuses the recorded inode number holds data: pointing
+	// the journal at a same-size sparse file with some data must not mark it.
+	other := filepath.Join(native, "sessions", "holey-data.bin")
+	if file, err := os.Create(other); err != nil {
+		t.Fatal(err)
+	} else {
+		_, writeErr := file.WriteAt([]byte("real data"), 0)
+		if err := errors.Join(writeErr, file.Truncate(info.Size()), file.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	otherInfo, err := os.Lstat(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasHoles(otherInfo) {
+		// A record for this inode whose manifest exists: compared with the
+		// original bytes, the data file is not the converted file.
+		manifestData, err := os.ReadFile(filepath.Join(ManifestRoot(store), key+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ManifestRoot(store), "zst-fake.json"), manifestData, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fake := journalRecord{Version: 1, Key: "zst-fake", Path: other, Inode: inode(otherInfo), EncodedBytes: otherInfo.Size(), EncodedSHA256: prepared.Marker.EncodedSHA256}
+		if err := writeDurableJSON(journalPath(store, "zst-fake"), fake); err != nil {
+			t.Fatal(err)
+		}
+		if found, err := FindOutstanding(context.Background(), store, native, source); err != nil || len(found.LostMarkers) != 1 || found.LostMarkers[0] != moved {
+			t.Fatalf("a data file sharing a recorded inode counted = %#v, %v", found, err)
+		}
+		// Without the original to compare, it cannot be ruled out.
+		if found, err := FindOutstanding(context.Background(), store, native, nil); err != nil || len(found.LostMarkers) != 2 {
+			t.Fatalf("an unverifiable candidate was not counted = %#v, %v", found, err)
+		}
+		dataScan, err := ScanNative(context.Background(), native)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, withSource := range []*Source{nil, source} {
+			if outcome, err := repairMarker(context.Background(), store, withSource, "zst-fake", dataScan); err != nil || outcome == markerRepaired {
+				t.Fatalf("repair of a data file = %v, %v", outcome, err)
+			}
+		}
+		if _, marked, _ := ReadMarker(other); marked {
+			t.Fatal("a file holding data was marked as folded")
+		}
+		_ = os.Remove(journalPath(store, "zst-fake"))
+		_ = os.Remove(filepath.Join(ManifestRoot(store), "zst-fake.json"))
+	} else {
+		t.Logf("filesystem did not keep %s sparse; inode-reuse case not exercised", other)
+	}
+
+	// A temporary journal file left by a crash is not a record.
+	if err := os.WriteFile(filepath.Join(StateRoot(store), "journal", ".tmp-123.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FindOutstanding(context.Background(), store, native, nil); err != nil {
+		t.Fatalf("a leftover temporary journal file failed readiness: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(StateRoot(store), "journal", "zst-broken.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FindOutstanding(context.Background(), store, native, nil); err == nil {
+		t.Fatal("an unreadable journal record did not fail readiness")
+	}
+	if repaired, err := RepairLostMarkers(context.Background(), store, native, source); err != nil || repaired != 1 {
+		t.Fatalf("repair past an unreadable record = %d, %v", repaired, err)
+	}
+	if _, marked, _ := ReadMarker(moved); !marked {
+		t.Fatal("the converted file was not repaired at its new name")
+	}
+}
+
+// A folded file renamed away from the Codex name keeps its manifest: the
+// sweep reads every file's marker, not only rollout names.
+func TestSweepKeepsTheManifestOfARenamedFoldedFile(t *testing.T) {
+	requireSupport(t)
+	store, native := fixture(t)
+	path := filepath.Join(native, "sessions", "rollout-renamed-0199aaaa-0000-7000-8000-000000000011.jsonl.zst")
+	original := writeCodexZst(t, path, rolloutContent(9, 100), time.Now().Add(-time.Hour))
+	source := NewSource(store, testPacks{})
+	defer source.Close()
+	prepared, err := Prepare(context.Background(), source, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Convert(store, prepared); err != nil {
+		t.Fatal(err)
+	}
+	// An AppleDouble-style name is never a candidate, but is still scanned.
+	renamed := filepath.Join(native, "archived_sessions", "._notes.bin")
+	if err := os.MkdirAll(filepath.Dir(renamed), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, renamed); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := FindOutstanding(context.Background(), store, native, source); err != nil || len(found.Marked) != 1 {
+		t.Fatalf("renamed folded file not outstanding = %#v, %v", found, err)
+	}
+	for _, at := range []time.Duration{2, 4, 6} {
+		scan, err := ScanNative(context.Background(), native)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result, err := Sweep(context.Background(), store, source, scan, time.Now().Add(at*sweepGrace)); err != nil || result.Released != 0 {
+			t.Fatalf("sweep released the manifest of a renamed folded file = %#v, %v", result, err)
+		}
+	}
+	if err := Restore(context.Background(), source, renamed); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(renamed); err != nil || !bytes.Equal(data, original) {
+		t.Fatalf("restored bytes differ: %v", err)
+	}
+}
+
+// An interrupted restore leaves the original bytes at the start; if the
+// filesystem keeps the rest released and the marker is then lost, the file is
+// still recognized against the original and restored.
+func TestPartlyRestoredFileWithLostMarkerIsRecognized(t *testing.T) {
+	requireSupport(t)
+	store, native := fixture(t)
+	path := filepath.Join(native, "sessions", "rollout-partial-0199aaaa-0000-7000-8000-000000000012.jsonl.zst")
+	original := writeCodexZst(t, path, rolloutContent(10, 400), time.Now().Add(-time.Hour))
+	source := NewSource(store, testPacks{})
+	defer source.Close()
+	prepared, err := Prepare(context.Background(), source, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The conversion leaves the first MiB allocated and the restore wrote
+	// only that part back before it was interrupted.
+	previous := releaseFileBlocks
+	releaseFileBlocks = func(file *os.File, size int64) error {
+		return releaseTestRange(file, 1<<20, size-(1<<20))
+	}
+	err = Convert(store, prepared)
+	releaseFileBlocks = previous
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := removeTestXattr(path, MarkerAttribute); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasHoles(info) {
+		t.Skip("filesystem did not keep the file partly released")
+	}
+	if found, err := FindOutstanding(context.Background(), store, native, source); err != nil || len(found.LostMarkers) != 1 {
+		t.Fatalf("partly restored file = %#v, %v", found, err)
+	}
+	if repaired, err := RepairLostMarkers(context.Background(), store, native, source); err != nil || repaired != 1 {
+		t.Fatalf("repair = %d, %v", repaired, err)
+	}
+	if err := Restore(context.Background(), source, path); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, original) {
+		t.Fatalf("restored bytes differ: %v", err)
+	}
+}
+
+// Two trees on different filesystems can hold files with the same inode
+// number; a decoy must not hide the converted file from repair.
+func TestRepairLooksAtEveryFileWithTheJournaledInode(t *testing.T) {
+	requireSupport(t)
+	store, native := fixture(t)
+	path := filepath.Join(native, "sessions", "rollout-collide-0199aaaa-0000-7000-8000-000000000013.jsonl.zst")
+	writeCodexZst(t, path, rolloutContent(11, 100), time.Now().Add(-time.Hour))
+	source := NewSource(store, testPacks{})
+	defer source.Close()
+	prepared, err := Prepare(context.Background(), source, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Convert(store, prepared); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeTestXattr(path, MarkerAttribute); err != nil {
+		t.Fatal(err)
+	}
+	scan, err := ScanNative(context.Background(), native)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoyPath := filepath.Join(t.TempDir(), "decoy")
+	if err := os.WriteFile(decoyPath, []byte("other"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	decoyInfo, err := os.Lstat(decoyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ino := inode(info)
+	scan.Unmarked[ino] = append([]NativeFile{{Path: decoyPath, Info: decoyInfo}}, scan.Unmarked[ino]...)
+	key, _ := ManifestKey(prepared.Marker.Manifest)
+	if outcome, err := repairMarker(context.Background(), store, source, key, scan); err != nil || outcome != markerRepaired {
+		t.Fatalf("repair behind a colliding inode = %v, %v", outcome, err)
+	}
+	if _, marked, _ := ReadMarker(path); !marked {
+		t.Fatal("the converted file was not repaired")
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/samekind/codexfold/internal/mountfs"
 	"github.com/samekind/codexfold/internal/storage"
 	"github.com/samekind/codexfold/internal/vfs"
 )
@@ -156,10 +157,14 @@ func upsertManagedSessionRegistryEntryIfPresent(store string, sessionID string, 
 	return ErrManagedSessionRegistryChanged
 }
 
+// namespace, when the daemon serves a canonical namespace, returns its current
+// snapshot. It is read after state discovery, so it is never older than the
+// states this publication saw.
 func publishManagedSessionRegistryAtFinalFence(
 	store string,
 	known map[string]uint64,
 	transactionRemovals map[string]struct{},
+	namespace func() mountfs.ManagedNamespaceSnapshot,
 ) (snapshot managedSessionRegistryFinalSnapshot, resultErr error) {
 	retirementLock, err := storage.AcquireOperationLock(store, canonicalRetirementRecoveryLock)
 	if err != nil {
@@ -208,6 +213,9 @@ func publishManagedSessionRegistryAtFinalFence(
 	for sessionID := range transactionRemovals {
 		removals[sessionID] = struct{}{}
 	}
+	for _, sessionID := range unnamedRegistryEntriesWithoutState(snapshot.Registry, retainedIDs, known, namespace) {
+		removals[sessionID] = struct{}{}
+	}
 	for sessionID := range removals {
 		delete(snapshot.Retained, sessionID)
 	}
@@ -226,4 +234,48 @@ func publishManagedSessionRegistryAtFinalFence(
 		delete(known, sessionID)
 	}
 	return snapshot, nil
+}
+
+// unnamedRegistryEntriesWithoutState lists registry entries that a complete
+// canonical namespace does not name, that have no state left and that are not
+// mounted. Only an enrollment reservation gets there: a reload registered its
+// prepared state, then the enrollment was rejected or set aside at startup
+// before it was ever published. Such an id never had a route, so there is
+// nothing for the registry to protect, and keeping it makes every later reload
+// report managed state as missing.
+func unnamedRegistryEntriesWithoutState(
+	registry ManagedSessionRegistry,
+	retained map[string]struct{},
+	known map[string]uint64,
+	namespace func() mountfs.ManagedNamespaceSnapshot,
+) []string {
+	if namespace == nil {
+		return nil
+	}
+	var candidates []string
+	for _, entry := range registry.Entries {
+		if _, hasState := retained[entry.ID]; hasState {
+			continue
+		}
+		if _, mounted := known[entry.ID]; mounted {
+			continue
+		}
+		candidates = append(candidates, entry.ID)
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	current := namespace()
+	if !current.Complete {
+		return nil
+	}
+	unnamed := candidates[:0]
+	for _, sessionID := range candidates {
+		_, named := current.Routes[sessionID]
+		_, unresolved := current.Unresolved[sessionID]
+		if !named && !unresolved {
+			unnamed = append(unnamed, sessionID)
+		}
+	}
+	return unnamed
 }

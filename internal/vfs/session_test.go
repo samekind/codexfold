@@ -1432,3 +1432,35 @@ func (c *vfsRejectingChecker) Check(_ context.Context, projection storage.Projec
 	c.Projection = projection
 	return storage.Assessment{}, storage.ErrBudgetExceeded
 }
+
+// A reader that returns the wrong bytes for the folded base must not turn
+// them into the session's permanent backing. On a real store this once
+// wrote daemon memory into a rollout.
+func TestCopyOnWriteRefusesABaseThatReadsBackWrong(t *testing.T) {
+	root := t.TempDir()
+	manifest, reader, source := sessionFixture(t, root)
+	session := openFixtureSession(t, root, manifest, reader, nil)
+	middle := manifest.Parts[1].Object.SHA256
+	original := reader[middle]
+	reader[middle] = bytes.Repeat([]byte{0}, len(original))
+	writer, err := session.OpenWriter()
+	if err != nil {
+		t.Fatalf("OpenWriter: %v", err)
+	}
+	if _, err := writer.WriteAt(context.Background(), []byte("X"), int64(len(source))); err == nil || !strings.Contains(err.Error(), "wrong content") {
+		t.Fatalf("WriteAt error = %v, want the base check to refuse", err)
+	}
+	_ = writer.Close()
+	if session.State().BackingPath != "" {
+		t.Fatalf("a backing was published from a wrong base: %#v", session.State())
+	}
+	reader[middle] = original
+	handle, err := session.OpenReader()
+	if err != nil {
+		t.Fatalf("OpenReader: %v", err)
+	}
+	defer handle.Close()
+	if got := readHandle(t, handle); !bytes.Equal(got, source) {
+		t.Fatalf("session content changed after the refused copy: %q", got)
+	}
+}
