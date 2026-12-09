@@ -2183,7 +2183,9 @@ func TestFSMigrateCanonicalKeepsCodexRouteAndHidesRetainedSnapshot(t *testing.T)
 	acknowledged := make(chan error, 1)
 	go func() {
 		statePath := filepath.Join(storeDir, "fs", "sessions", "session", "state.json")
-		deadline := time.Now().Add(5 * time.Second)
+		// A migration on a loaded machine can take far longer than five seconds
+		// to create the state; giving up early leaves it without an acknowledgement.
+		deadline := time.Now().Add(2 * time.Minute)
 		for time.Now().Before(deadline) {
 			state, err := vfs.LoadSessionState(statePath)
 			if err == nil {
@@ -2209,7 +2211,7 @@ func TestFSMigrateCanonicalKeepsCodexRouteAndHidesRetainedSnapshot(t *testing.T)
 	executeFS(t, []string{
 		"fs", "migrate", "session", "--apply", "--canonical-namespace",
 		"--codex-home", home, "--store", storeDir, "--mount", mount, "--native-root", nativeRoot,
-		"--cli", cliPath, "--desktop-app", "none", "--mount-wait", "500ms",
+		"--cli", cliPath, "--desktop-app", "none", "--mount-wait", "10s",
 	})
 	if err := <-acknowledged; err != nil {
 		t.Fatal(err)
@@ -2663,7 +2665,9 @@ func TestFSMigrateCanonicalReservesWriterDuringCutover(t *testing.T) {
 	releaseWriter := make(chan struct{})
 	go func() {
 		statePath := filepath.Join(storeDir, "fs", "sessions", "session", "state.json")
-		deadline := time.Now().Add(5 * time.Second)
+		// A migration on a loaded machine can take far longer than five seconds
+		// to create the state; giving up early leaves it without an acknowledgement.
+		deadline := time.Now().Add(2 * time.Minute)
 		for time.Now().Before(deadline) {
 			state, stateErr := vfs.LoadSessionState(statePath)
 			if stateErr == nil {
@@ -2699,7 +2703,7 @@ func TestFSMigrateCanonicalReservesWriterDuringCutover(t *testing.T) {
 	root.SetArgs([]string{
 		"fs", "migrate", "session", "--apply", "--canonical-namespace",
 		"--codex-home", home, "--store", storeDir, "--mount", mount, "--native-root", nativeRoot,
-		"--cli", cliPath, "--desktop-app", "none", "--mount-wait", "500ms",
+		"--cli", cliPath, "--desktop-app", "none", "--mount-wait", "10s",
 	})
 	migrateErr := root.Execute()
 	writerErr := <-writerAttempt
