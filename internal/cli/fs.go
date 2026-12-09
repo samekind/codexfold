@@ -1375,6 +1375,16 @@ func newFSServeCommand() *cobra.Command {
 					return storage.StorageGCResult{}, false, ctx.Err()
 				case <-enrollmentReady:
 				}
+				// The pass verifies every packed session before it may remove
+				// an old pack generation, which takes minutes of several cores.
+				// Right after a login or restart that is exactly when Codex and
+				// other readers load their sessions through the mount, so the
+				// old generation waits until they are done.
+				select {
+				case <-ctx.Done():
+					return storage.StorageGCResult{}, false, ctx.Err()
+				case <-time.After(startupStorageMaintenanceDelay):
+				}
 				return startupStorageGC(ctx, store)
 			})
 			var storageStatusDone <-chan struct{}
@@ -3337,7 +3347,15 @@ func conservativeStoredBytes(rawBytes int64) (int64, error) {
 	return rawBytes + overhead, nil
 }
 
+// startupStorageMaintenanceDelay keeps the startup storage pass out of the
+// minutes after a login or a daemon restart.
+var startupStorageMaintenanceDelay = 15 * time.Minute
+
 func startupStorageGC(ctx context.Context, store string) (storage.StorageGCResult, bool, error) {
+	// A build cut off by a restart leaves a staging generation that shares
+	// most of its blocks with live packs but holds gigabytes of its own.
+	// Best effort: a build that is running right now keeps its directories.
+	_, _ = pack.RemoveAbandonedBuilds(store)
 	// This maintenance pass can only authorize removal of an old pack
 	// generation. Other GC candidates have no exact-removal authorizer here.
 	// Avoid an expensive full-store doctor and two inventory scans when every
