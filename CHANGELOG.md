@@ -6,6 +6,8 @@ pre-1.0, so a minor version may contain compatibility changes.
 
 ## [Unreleased]
 
+## [0.4.0-beta.3] - 2026-12-09
+
 ### Added
 
 - Windows WinFsp drive hosting, persistent SCM folding service, native tray with
@@ -57,6 +59,65 @@ pre-1.0, so a minor version may contain compatibility changes.
 
 ### Fixed
 
+- CodexFold no longer reads Codex's thread index to decide where a folded file
+  lives. Codex repoints a thread at a new rollout file when it compacts the
+  context, or when a message is edited, reverted or forked, and it compresses
+  idle rollouts to `.jsonl.zst`. The service used to follow that pointer. On a
+  real machine it moved folded history onto Codex's new files, which hid them,
+  made Codex's open writer fail with EIO and removed the original path. Codex
+  then showed "thread not found", "Failed to edit message" or "Compaction
+  interrupted", and wrote its next turns into the wrong file.
+  - Routes now come only from CodexFold's own namespace, which records every
+    create, rename and unlink made through the mount.
+  - Each file is folded as its own object with a random `file-` id: originals,
+    continuation rollouts, forks and subagent rollouts alike. Enrollment scans
+    the native directories instead of Codex's database. The daemon folds each
+    file in one transaction and never removes the native file before
+    publishing its route.
+  - On first start, existing folded sessions are named from the path they were
+    folded from. A session whose path is now occupied by another file is left
+    unmounted and listed for `fs namespace resolve`, instead of being guessed.
+  - `fs rollback` works for every managed file, including ones Codex does not
+    list, and refuses to overwrite a different native file.
+  - New `fs restore-all` turns every folded file back into an ordinary file as
+    the first step of an uninstall. `fs namespace backfill` shows the naming
+    decision for each legacy session without changing anything.
+  - The daemon, recovery and rollback keep working when `state_5.sqlite` is
+    missing or locked.
+  - On a real machine the first start named all 2,568 existing sessions in
+    about a second. Two threads that Codex had continued in new files got
+    their folded history back at its original path. One of them had a turn
+    hidden behind the folded copy, and Codex now shows it.
+- Automatic folding no longer fails every cycle on a session id that was
+  deleted and then reused. An older build gave a later file the same id as a
+  deleted session. That state stayed tied to the deletion record, and every
+  cycle failed trying to clean up its original. Cleanup now skips deleted
+  ids, as the service already does. On one machine every cycle had failed
+  for 9 hours, and the status stayed in "reclaiming".
+- `fs service update-daemon-live` no longer waits for a folding cycle to
+  finish. It interrupts the cycle the way turning folding off does, and the
+  new daemon resumes it. A failing cycle had held an update back for hours.
+  The result names the interrupted phase.
+- Session management no longer stays at "recovering" after a fold was
+  rejected or cut off. A reload registers the prepared state of a fold in
+  progress. When the fold was rejected because the file changed, or a restart
+  set it aside, its name went away but its registry entry stayed, and every
+  later reload reported that session as missing. The mount kept working, but
+  the status never became healthy and the menu bar kept reporting it. On a
+  real machine this followed a restart that interrupted a fold. The registry
+  now drops an entry that has no state, is not mounted, and is neither named
+  nor unresolved in a complete namespace.
+- The service is usable sooner after a login or a restart. The first storage
+  pass verified every packed session before it could remove an old pack
+  generation, and it ran right away, on several cores, while Codex and other
+  readers were loading their sessions through the mount. It now waits 15
+  minutes.
+- Pack builds cut off by a restart no longer leave gigabytes behind. A killed
+  build left its staging generation (`packs/.generation-*`) and its reference
+  index (`.pack-references-*`), and maintenance never removed them. On a real
+  machine three such generations and four indexes held about 3.2 GB of their
+  own. The storage pass now removes them while it holds the objects lock that
+  every build takes first, so a running build keeps its directories.
 - Old pack generations are removed while Codex has folded threads open. Removal
   waited until no folded session had a reader or writer. Codex keeps the
   threads it shows open, so that point rarely came. Each enrollment cycle still
@@ -388,7 +449,9 @@ pre-1.0, so a minor version may contain compatibility changes.
 
 - Initial local-first scan, fold, exact restore, and object-store release.
 
-[Unreleased]: https://github.com/samekind/codexfold/compare/v0.4.0-beta.1...HEAD
+[Unreleased]: https://github.com/samekind/codexfold/compare/v0.4.0-beta.3...HEAD
+[0.4.0-beta.3]: https://github.com/samekind/codexfold/compare/v0.4.0-beta.2...v0.4.0-beta.3
+[0.4.0-beta.2]: https://github.com/samekind/codexfold/compare/v0.4.0-beta.1...v0.4.0-beta.2
 [0.4.0-beta.1]: https://github.com/samekind/codexfold/compare/v0.3.0-beta.2...v0.4.0-beta.1
 [0.3.0-beta.2]: https://github.com/samekind/codexfold/compare/v0.3.0-beta.1...v0.3.0-beta.2
 [0.3.0-beta.1]: https://github.com/samekind/codexfold/compare/v0.2.1...v0.3.0-beta.1

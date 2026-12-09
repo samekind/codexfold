@@ -12,7 +12,7 @@ It finds exact duplicate raw JSON string tokens, complete JSONL records, and con
 
 ## Current Status
 
-`v0.4.0-beta.2` is the current `fs-engine-preview`. It makes the fold actually give the space back: reclamation no longer blocks itself behind the daemon's own writer leases, so retained pack generations fall away instead of accumulating, and a fix can now be shipped with `fs service update-daemon-live` without stopping Codex or dropping the mount. It builds on the measured batch sizing and the enrollment recovery of `v0.4.0-beta.1`, and on the bounded Pack V3 storage, verified loose-object and native-snapshot retirement, and Pack-only recovery introduced in `v0.3.0-beta.2`.
+`v0.4.0-beta.3` is the current `fs-engine-preview`. Each folded file now has its own identity: CodexFold finds a folded file through its own namespace instead of following Codex's thread index, so compaction, edits, reverts and forks no longer move folded history onto Codex's new files. It also folds the `.jsonl.zst` files Codex now compresses idle rollouts into, keeps folding on a nearly full disk, and removes old pack generations while Codex has folded threads open. It builds on the self-unblocking reclamation and `fs service update-daemon-live` of `v0.4.0-beta.2`, the measured batch sizing of `v0.4.0-beta.1`, and the Pack V3 storage and Pack-only recovery of `v0.3.0-beta.2`.
 
 Client version and build identity are diagnostic metadata only. Unknown or newly updated Codex clients do not pause enrollment, change session routes, or force native materialization; runtime safety is enforced by writer probes, exact-byte verification, mount health, storage budgets, journal recovery, and filesystem semantics.
 
@@ -58,11 +58,11 @@ how the local fixes and Windows preview are combined without dropping either.
 Install the versioned preview with Go:
 
 ```bash
-go install github.com/samekind/codexfold/cmd/codexfold@v0.4.0-beta.2
+go install github.com/samekind/codexfold/cmd/codexfold@v0.4.0-beta.3
 codexfold --version
 ```
 
-The [GitHub Release](https://github.com/samekind/codexfold/releases/tag/v0.4.0-beta.2) provides checksum-covered default CLI archives for macOS, Linux, and Windows on `amd64` and `arm64`. These archives expose the local storage and recovery command surface; they do not contain a generally signed macOS FSKit App.
+The [GitHub Release](https://github.com/samekind/codexfold/releases/tag/v0.4.0-beta.3) provides checksum-covered default CLI archives for macOS, Linux, and Windows on `amd64` and `arm64`. These archives expose the local storage and recovery command surface; they do not contain a generally signed macOS FSKit App.
 
 The FSKit App under `platform/darwin/fskit` currently requires Xcode 27, XcodeGen, an eligible Apple development team, and source signing. The validated App uses a maintainer Apple Development identity and is neither Developer ID distributed nor notarized for general installation. Follow the [maintainer guide](docs/maintainer-guide.md) and use only an isolated Codex home until the product contract permits production promotion.
 
@@ -189,4 +189,4 @@ codexfold gc --apply
 git diff --check
 ```
 
-See the [changelog](CHANGELOG.md), [v0.4.0-beta.2 release notes](docs/releases/v0.4.0-beta.2.md), [architecture](docs/design.md), [Fold V1 format](docs/fold-v1.md), [v0.2 validation](docs/validation-v0.2.md), [transparent filesystem product contract](docs/superpowers/specs/2026-07-11-transparent-session-filesystem-design.md), and [maintainer guide](docs/maintainer-guide.md).
+See the [changelog](CHANGELOG.md), [v0.4.0-beta.3 release notes](docs/releases/v0.4.0-beta.3.md), [architecture](docs/design.md), [Fold V1 format](docs/fold-v1.md), [v0.2 validation](docs/validation-v0.2.md), [transparent filesystem product contract](docs/superpowers/specs/2026-07-11-transparent-session-filesystem-design.md), and [maintainer guide](docs/maintainer-guide.md).
