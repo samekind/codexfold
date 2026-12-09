@@ -118,6 +118,11 @@ pre-1.0, so a minor version may contain compatibility changes.
   machine three such generations and four indexes held about 3.2 GB of their
   own. The storage pass now removes them while it holds the objects lock that
   every build takes first, so a running build keeps its directories.
+- Reading a status file no longer fails when its publisher replaces it at the
+  same moment. Every status write renames a complete file into place, about
+  once a second per component, and a read that overlapped a rename reported
+  that the status had changed. The live-update takeover check and the Windows
+  tray read these files. A read now starts over, up to eight times.
 - Old pack generations are removed while Codex has folded threads open. Removal
   waited until no folded session had a reader or writer. Codex keeps the
   threads it shows open, so that point rarely came. Each enrollment cycle still
