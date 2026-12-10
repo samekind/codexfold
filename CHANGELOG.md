@@ -30,9 +30,10 @@ pre-1.0, so a minor version may contain compatibility changes.
     in full) every 30 s, and a native replacement whose fold failed is
     retried after 10 minutes or when it changes, not every 10 s.
 - A volume sync flushes only files written through the mount since their
-  last sync. It used to fsync every open handle, and Go's fsync on macOS is
-  `F_FULLFSYNC`, which flushes the whole drive cache: with about 4,900
-  read-only handles open, one sync made 7,188 full flushes over 9 s.
+  last sync. FSKit asks for one often while Codex works, at times about 160
+  a second, and each fsynced every open writer even with nothing new to
+  write. Go's fsync on macOS is `F_FULLFSYNC`, which flushes the whole drive
+  cache: five open Codex rollouts made 7,188 full flushes in 9 s.
 - Reads of packed sessions look objects up far more cheaply. Opening a pack
   generation validated its 2 million index records one small read at a
   time, 2.5 s on every resolver open; it now streams the index in 4 MiB
