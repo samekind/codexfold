@@ -3,6 +3,7 @@ package mountfs
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -476,5 +477,44 @@ func TestManagedNamespaceNativeRenameIntentReplay(t *testing.T) {
 				t.Fatal("intent replay chose wrong inode")
 			}
 		})
+	}
+}
+
+func TestManagedNamespaceFailedFoldWaitsForTheFileToChange(t *testing.T) {
+	f, store, _, route, _ := namespaceFixture(t)
+	namespaceNativeReplacement(t, f, route, []byte("{\"replacement\":1}\n"))
+	attempts := 0
+	failing := func(context.Context, string, string) (*vfs.Session, io.Closer, error) {
+		attempts++
+		return nil, nil, errors.New("fold failed")
+	}
+	if err := f.FoldNativeReplacements(context.Background(), failing); err == nil || attempts != 1 {
+		t.Fatalf("first fold: attempts=%d err=%v", attempts, err)
+	}
+	// The same unchanged file is not folded again on every pass.
+	if err := f.FoldNativeReplacements(context.Background(), failing); err != nil || attempts != 1 {
+		t.Fatalf("unchanged failed replacement was folded again: attempts=%d err=%v", attempts, err)
+	}
+	// It is retried once the retry interval has passed.
+	f.mu.Lock()
+	for name, failed := range f.failedReplacements {
+		failed.at = failed.at.Add(-failedReplacementRetry)
+		f.failedReplacements[name] = failed
+	}
+	f.mu.Unlock()
+	if err := f.FoldNativeReplacements(context.Background(), failing); err == nil || attempts != 2 {
+		t.Fatalf("failed replacement was not retried after the interval: attempts=%d err=%v", attempts, err)
+	}
+	// And at once when the file changes.
+	want := []byte("{\"replacement\":2}\n")
+	namespaceNativeReplacement(t, f, route, want)
+	if err := f.FoldNativeReplacements(context.Background(), namespacePrepare(t, store)); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(namespaceRead(t, f, route), want) {
+		t.Fatal("changed replacement was not folded")
+	}
+	if len(f.failedReplacements) != 0 {
+		t.Fatalf("folded replacement stayed remembered as failed: %#v", f.failedReplacements)
 	}
 }

@@ -3,6 +3,7 @@ package storage
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -47,6 +48,10 @@ type Inventory struct {
 type Options struct {
 	StoreDir            string
 	AllowMetadataIssues bool
+	// ManifestCache, when set, lets a scan reuse what an earlier scan read
+	// from manifests whose files are unchanged. Only read-only observers
+	// should set it.
+	ManifestCache *ManifestCache
 }
 
 type manifestRecord struct {
@@ -110,6 +115,7 @@ type scanner struct {
 	journalPending      map[string]bool
 	currentPack         string
 	allowMetadataIssues bool
+	manifestCache       *ManifestCache
 }
 
 func Scan(ctx context.Context, options Options) (Inventory, error) {
@@ -165,6 +171,7 @@ func prepareScanner(ctx context.Context, options Options) (*scanner, bool, error
 		backings: make(map[string]struct{}), snapshots: make(map[string]struct{}),
 		journalOwned: make(map[string]struct{}), journalPending: make(map[string]bool),
 		allowMetadataIssues: options.AllowMetadataIssues,
+		manifestCache:       options.ManifestCache,
 	}
 	if err := s.loadManifests(); err != nil {
 		return nil, false, err
@@ -185,7 +192,8 @@ func prepareScanner(ctx context.Context, options Options) (*scanner, bool, error
 
 func (s *scanner) loadManifests() error {
 	root := filepath.Join(s.store, "manifests")
-	return walkIfPresent(root, func(path string, entry os.DirEntry, walkErr error) error {
+	seen := make(map[string]struct{})
+	err := walkIfPresent(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -195,7 +203,8 @@ func (s *scanner) loadManifests() error {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
 			return nil
 		}
-		manifest, err := decodeManifest(path)
+		seen[path] = struct{}{}
+		manifest, err := s.manifestCache.decode(path)
 		if err != nil {
 			return s.metadataIssue(err)
 		}
@@ -215,6 +224,10 @@ func (s *scanner) loadManifests() error {
 		s.primaryManifests[manifest.Session.ID] = manifest
 		return nil
 	})
+	if err == nil {
+		s.manifestCache.retain(seen)
+	}
+	return err
 }
 
 func (s *scanner) loadStatesAndJournals() error {
@@ -530,25 +543,32 @@ func (s *scanner) addFile(usage *FileUsage, path string, info os.FileInfo) error
 }
 
 func decodeManifest(path string) (manifestRecord, error) {
+	manifest, _, err := decodeManifestWithDigest(path)
+	return manifest, err
+}
+
+// decodeManifestWithDigest also returns the SHA-256 of the manifest's bytes.
+func decodeManifestWithDigest(path string) (manifestRecord, string, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
-		return manifestRecord{}, fmt.Errorf("inspect manifest %s: %w", path, err)
+		return manifestRecord{}, "", fmt.Errorf("inspect manifest %s: %w", path, err)
 	}
 	if !info.Mode().IsRegular() {
-		return manifestRecord{}, fmt.Errorf("manifest %s is not a regular file", path)
+		return manifestRecord{}, "", fmt.Errorf("manifest %s is not a regular file", path)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return manifestRecord{}, fmt.Errorf("read manifest %s: %w", path, err)
+		return manifestRecord{}, "", fmt.Errorf("read manifest %s: %w", path, err)
 	}
 	var manifest manifestRecord
 	if err := json.Unmarshal(data, &manifest); err != nil {
-		return manifestRecord{}, fmt.Errorf("decode manifest %s: %w", path, err)
+		return manifestRecord{}, "", fmt.Errorf("decode manifest %s: %w", path, err)
 	}
 	if err := validateManifestRecord(manifest); err != nil {
-		return manifestRecord{}, fmt.Errorf("invalid manifest %s: %w", path, err)
+		return manifestRecord{}, "", fmt.Errorf("invalid manifest %s: %w", path, err)
 	}
-	return manifest, nil
+	digest := sha256.Sum256(data)
+	return manifest, hex.EncodeToString(digest[:]), nil
 }
 
 func validateManifestRecord(manifest manifestRecord) error {

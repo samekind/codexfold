@@ -506,6 +506,13 @@ func TestManagedDeletionReconcileDefersForReaderAndDoesNotReviveOnRestart(t *tes
 	if _, err := os.Lstat(tombstone.SessionPath); err != nil {
 		t.Fatalf("busy reader lost state before release: %v", err)
 	}
+	busyDeletions, err := vfs.DiscoverSessionDeletions(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, replay := reconcileManagedSessionDeletionSetRemembering(store, filesystem, true, busyDeletions, known, knownRoutes, knownPacks, map[string]vfs.SessionDeletion{}); replay.Unfinished != 1 {
+		t.Fatalf("a deletion waiting for its reader was not reported unfinished: %+v", replay)
+	}
 	if errno := filesystem.Release(handle); errno != 0 {
 		t.Fatalf("release managed reader: %v", errno)
 	}
@@ -514,6 +521,45 @@ func TestManagedDeletionReconcileDefersForReaderAndDoesNotReviveOnRestart(t *tes
 	}
 	if _, err := os.Lstat(tombstone.SessionPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("released deletion state remains: %v", err)
+	}
+
+	// A purge this process already saw complete is not proven again on every
+	// pass while its tombstone is unchanged.
+	completed := map[string]vfs.SessionDeletion{}
+	deletions, err := vfs.DiscoverSessionDeletions(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, cleanupErr, replay := reconcileManagedSessionDeletionSetRemembering(store, filesystem, true, deletions, known, knownRoutes, knownPacks, completed); cleanupErr != nil || replay != (managedDeletionReplay{Replayed: 1}) {
+		t.Fatalf("remember completed deletion: replay=%+v %v", replay, cleanupErr)
+	}
+	if completed["session"] != tombstone {
+		t.Fatalf("completed deletion was not remembered: %#v", completed)
+	}
+	quarantine := filepath.Dir(tombstone.RetiredSessionPath)
+	if err := os.MkdirAll(quarantine, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, cleanupErr, replay := reconcileManagedSessionDeletionSetRemembering(store, filesystem, true, deletions, known, knownRoutes, knownPacks, completed); cleanupErr != nil || replay != (managedDeletionReplay{}) {
+		t.Fatalf("a remembered complete deletion was replayed: replay=%+v %v", replay, cleanupErr)
+	}
+	if _, _, cleanupErr := reconcileManagedSessionDeletionSet(store, filesystem, true, deletions, known, knownRoutes, knownPacks); cleanupErr == nil {
+		t.Fatal("replay without memory did not prove the purge again")
+	}
+	changed := deletions[0]
+	changed.OperationToken += "-changed"
+	if _, _, cleanupErr, _ := reconcileManagedSessionDeletionSetRemembering(store, filesystem, true, []vfs.SessionDeletion{changed}, known, knownRoutes, knownPacks, completed); cleanupErr == nil {
+		t.Fatal("a changed tombstone was not replayed")
+	}
+	if _, exists := completed["session"]; exists {
+		t.Fatal("a changed tombstone stayed remembered")
+	}
+	stale := map[string]vfs.SessionDeletion{"gone": tombstone}
+	if _, _, cleanupErr, _ := reconcileManagedSessionDeletionSetRemembering(store, filesystem, true, nil, known, knownRoutes, knownPacks, stale); cleanupErr != nil || len(stale) != 0 {
+		t.Fatalf("a deletion whose tombstone is gone stayed remembered: %#v %v", stale, cleanupErr)
+	}
+	if err := os.Remove(quarantine); err != nil {
+		t.Fatal(err)
 	}
 
 	restarted := mountfs.NewCanonical()

@@ -950,6 +950,25 @@ func applyNativeRename(n *managedNamespace) {
 
 // FoldNativeReplacements is background-only. Native open files are left alone;
 // a changed source simply remains native until a later stable attempt.
+// failedReplacementRetry is how long a native replacement whose fold failed
+// is left alone while the file stays unchanged.
+const failedReplacementRetry = 10 * time.Minute
+
+type failedNativeReplacement struct {
+	info os.FileInfo
+	at   time.Time
+}
+
+// replacementFailedRecently reports whether this exact version of a native
+// replacement already failed to fold within the retry interval.
+func (f *Filesystem) replacementFailedRecently(name string, info os.FileInfo) bool {
+	f.mu.RLock()
+	failed, ok := f.failedReplacements[name]
+	f.mu.RUnlock()
+	return ok && time.Since(failed.at) < failedReplacementRetry && os.SameFile(failed.info, info) &&
+		failed.info.Size() == info.Size() && failed.info.ModTime().Equal(info.ModTime())
+}
+
 func (f *Filesystem) FoldNativeReplacements(ctx context.Context, prepare func(context.Context, string, string) (*vfs.Session, io.Closer, error)) error {
 	f.mu.RLock()
 	var names []string
@@ -990,6 +1009,9 @@ func (f *Filesystem) FoldNativeReplacements(ctx context.Context, prepare func(co
 		if err != nil {
 			return err
 		}
+		if f.replacementFailedRecently(name, before) {
+			continue
+		}
 		var random [16]byte
 		if _, err := rand.Read(random[:]); err != nil {
 			return err
@@ -1011,6 +1033,12 @@ func (f *Filesystem) FoldNativeReplacements(ctx context.Context, prepare func(co
 		unchanged := statErr == nil && os.SameFile(before, after) && before.Size() == after.Size() && before.ModTime().Equal(after.ModTime())
 		n = f.cloneManagedNamespaceLocked()
 		if prepareErr != nil || session == nil || !unchanged || !n.Native[name] || f.nativePathBusyLocked(name) {
+			if prepareErr != nil && unchanged {
+				if f.failedReplacements == nil {
+					f.failedReplacements = make(map[string]failedNativeReplacement)
+				}
+				f.failedReplacements[name] = failedNativeReplacement{info: after, at: time.Now()}
+			}
 			n.Names[id] = managedName{Origin: name}
 			err = f.publishManagedNamespaceLocked(n)
 			f.mu.Unlock()
@@ -1042,6 +1070,7 @@ func (f *Filesystem) FoldNativeReplacements(ctx context.Context, prepare func(co
 		}
 		n.Names[id] = managedName{Origin: name, Path: name}
 		delete(n.Native, name)
+		delete(f.failedReplacements, name)
 		n.Cleanup[name] = cleanup
 		durable := true
 		if err := f.publishManagedNamespaceLocked(n); err != nil {

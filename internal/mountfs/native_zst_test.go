@@ -143,7 +143,11 @@ func TestFoldedNativeZstServesOriginalBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := filesystem.FinishNativeZst(context.Background(), source, nativezst.NativeFile{Path: nativePath, Info: info, Marker: marker, Folded: true}); !errors.Is(err, ErrNativeZstBusy) {
+	// The busy check comes before the proof, which reads every byte: with a
+	// canceled context a proof would fail with the cancellation instead.
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := filesystem.FinishNativeZst(canceled, source, nativezst.NativeFile{Path: nativePath, Info: info, Marker: marker, Folded: true}); !errors.Is(err, ErrNativeZstBusy) {
 		t.Fatalf("finish under an open handle = %v", err)
 	}
 	if errno := filesystem.Release(handle); errno != 0 {
