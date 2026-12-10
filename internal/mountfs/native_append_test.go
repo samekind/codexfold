@@ -435,3 +435,57 @@ func assertEmptyJournal(t *testing.T, root string) {
 		t.Fatalf("journal entries remained: %v", entries)
 	}
 }
+
+func TestVolumeSyncFlushesOnlyHandlesThatWrote(t *testing.T) {
+	filesystem, route, nativePath, base := nativeAppendTestFilesystem(t, "volume-sync")
+	writer := openNativeAppendTestHandle(t, filesystem, route)
+	defer filesystem.Release(writer)
+	reader, errno := filesystem.Open(route, os.O_RDONLY)
+	if errno != 0 {
+		t.Fatalf("open native reader: %v", errno)
+	}
+	defer filesystem.Release(reader)
+	// A sync of the reader's descriptor now fails, so a volume sync that
+	// touched it would report an error.
+	readerHandle, _ := filesystem.handle(reader)
+	if err := readerHandle.native.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if errno := filesystem.SyncAll(); errno != 0 {
+		t.Fatalf("volume sync touched handles that wrote nothing: %v", errno)
+	}
+	if errno := filesystem.Fsync(reader); errno == 0 {
+		t.Fatal("an explicit fsync of a handle must still sync it")
+	}
+
+	record := []byte("{\"record\":1}\n")
+	if n, errno := filesystem.Write(writer, record, int64(len(base))); errno != 0 || n != len(record) {
+		t.Fatalf("stage append: n=%d errno=%v", n, errno)
+	}
+	if errno := filesystem.SyncAll(); errno != 0 {
+		t.Fatalf("volume sync: %v", errno)
+	}
+	assertNativeBytes(t, nativePath, append(append([]byte(nil), base...), record...))
+	writerHandle, _ := filesystem.handle(writer)
+	writerHandle.mu.Lock()
+	unsynced := writerHandle.unsynced
+	writerHandle.mu.Unlock()
+	filesystem.unsyncedMu.Lock()
+	pending := len(filesystem.unsynced)
+	filesystem.unsyncedMu.Unlock()
+	if unsynced || pending != 0 {
+		t.Fatalf("a synced handle still counts as written: handle=%t pending=%d", unsynced, pending)
+	}
+	if n, errno := filesystem.Write(writer, record, int64(len(base)+len(record))); errno != 0 || n != len(record) {
+		t.Fatalf("stage second append: n=%d errno=%v", n, errno)
+	}
+	if errno := filesystem.Release(writer); errno != 0 {
+		t.Fatalf("release writer: %v", errno)
+	}
+	filesystem.unsyncedMu.Lock()
+	pending = len(filesystem.unsynced)
+	filesystem.unsyncedMu.Unlock()
+	if pending != 0 {
+		t.Fatalf("a released handle is still visited by volume syncs: %d", pending)
+	}
+}

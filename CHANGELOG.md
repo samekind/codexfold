@@ -29,6 +29,20 @@ pre-1.0, so a minor version may contain compatibility changes.
   - A folded Codex `.zst` held open is no longer re-proven (read and hashed
     in full) every 30 s, and a native replacement whose fold failed is
     retried after 10 minutes or when it changes, not every 10 s.
+- A volume sync flushes only files written through the mount since their
+  last sync. It used to fsync every open handle, and Go's fsync on macOS is
+  `F_FULLFSYNC`, which flushes the whole drive cache: with about 4,900
+  read-only handles open, one sync made 7,188 full flushes over 9 s.
+- Reads of packed sessions look objects up far more cheaply. Opening a pack
+  generation validated its 2 million index records one small read at a
+  time, 2.5 s on every resolver open; it now streams the index in 4 MiB
+  chunks, 58 ms, and keeps every 64th digest so a lookup reads one short
+  run instead of binary-searching the file (about 21 reads). Lookups made
+  while reading are remembered (16,384 objects), and an object's block
+  records are read together instead of one read each.
+- Codex `.zst` files that do not fold are remembered across restarts until
+  they change (or for 7 days), instead of being decoded again after every
+  daemon start.
 
 ## [0.4.0-beta.3] - 2026-12-09
 

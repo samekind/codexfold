@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -34,6 +35,10 @@ const (
 	nativeZstSettle       = 10 * time.Minute
 	nativeZstMinimumBytes = 16 << 10
 	nativeZstSweepEvery   = 10 * time.Minute
+	// A file that did not fold is left alone until it changes, across
+	// restarts too, and tried again after this long.
+	nativeZstSkipRetry = 7 * 24 * time.Hour
+	nativeZstSkipFile  = "skipped.json"
 )
 
 type nativeZstFolder struct {
@@ -42,21 +47,127 @@ type nativeZstFolder struct {
 	store       string
 	diagnostics io.Writer
 	refresh     func()
-	skipped     map[string]nativeZstIdentity
+	skipped     map[string]nativeZstSkip
+	skipDirty   bool
 	lastSweep   time.Time
 	lastError   string
 }
 
 type nativeZstIdentity struct {
 	size    int64
-	modTime time.Time
+	modTime int64
+}
+
+func nativeZstIdentityOf(info os.FileInfo) nativeZstIdentity {
+	return nativeZstIdentity{size: info.Size(), modTime: info.ModTime().UnixNano()}
+}
+
+// nativeZstSkip is a file a pass left alone as it was then: one that will
+// not fold (Codex wrote it with another encoder, or folding would not save
+// space) or whose blocks are as released as they get. Without it every
+// daemon start decoded and chunked all of them again: on one machine 1,445
+// files, several minutes of CPU after each start.
+type nativeZstSkip struct {
+	identity nativeZstIdentity
+	at       time.Time
+}
+
+type persistedNativeZstSkips struct {
+	Version int                               `json:"version"`
+	Files   map[string]persistedNativeZstSkip `json:"files"`
+}
+
+type persistedNativeZstSkip struct {
+	Size      int64 `json:"size"`
+	ModTimeNs int64 `json:"mod_time_ns"`
+	SkippedAt int64 `json:"skipped_at"`
+}
+
+func (z *nativeZstFolder) skip(path string, identity nativeZstIdentity) {
+	z.skipped[path] = nativeZstSkip{identity: identity, at: time.Now()}
+	z.skipDirty = true
+}
+
+func (z *nativeZstFolder) skips(path string, identity nativeZstIdentity) bool {
+	skipped, ok := z.skipped[path]
+	if !ok {
+		return false
+	}
+	if skipped.identity != identity || time.Since(skipped.at) >= nativeZstSkipRetry {
+		delete(z.skipped, path)
+		z.skipDirty = true
+		return false
+	}
+	return true
+}
+
+func loadNativeZstSkips(store string) map[string]nativeZstSkip {
+	skipped := make(map[string]nativeZstSkip)
+	data, err := os.ReadFile(filepath.Join(nativezst.StateRoot(store), nativeZstSkipFile))
+	if err != nil {
+		return skipped
+	}
+	var persisted persistedNativeZstSkips
+	if json.Unmarshal(data, &persisted) != nil || persisted.Version != 1 {
+		return skipped
+	}
+	for path, entry := range persisted.Files {
+		skipped[path] = nativeZstSkip{
+			identity: nativeZstIdentity{size: entry.Size, modTime: entry.ModTimeNs},
+			at:       time.Unix(entry.SkippedAt, 0),
+		}
+	}
+	return skipped
+}
+
+// saveSkips keeps only files the scan still saw. It is a cache: losing it
+// costs one more try of each file, so it is replaced without fsync.
+func (z *nativeZstFolder) saveSkips(seen map[string]struct{}) error {
+	for path := range z.skipped {
+		if _, ok := seen[path]; !ok {
+			delete(z.skipped, path)
+			z.skipDirty = true
+		}
+	}
+	if !z.skipDirty {
+		return nil
+	}
+	persisted := persistedNativeZstSkips{Version: 1, Files: make(map[string]persistedNativeZstSkip, len(z.skipped))}
+	for path, skipped := range z.skipped {
+		persisted.Files[path] = persistedNativeZstSkip{Size: skipped.identity.size, ModTimeNs: skipped.identity.modTime, SkippedAt: skipped.at.Unix()}
+	}
+	data, err := json.Marshal(persisted)
+	if err != nil {
+		return err
+	}
+	directory := nativezst.StateRoot(z.store)
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return err
+	}
+	temporary, err := os.CreateTemp(directory, ".skipped-*.tmp")
+	if err != nil {
+		return err
+	}
+	temporaryPath := temporary.Name()
+	_, writeErr := temporary.Write(data)
+	closeErr := temporary.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		_ = os.Remove(temporaryPath)
+		return err
+	}
+	if err := os.Rename(temporaryPath, filepath.Join(directory, nativeZstSkipFile)); err != nil {
+		_ = os.Remove(temporaryPath)
+		return err
+	}
+	z.skipDirty = false
+	return nil
 }
 
 func startNativeZstFolding(ctx context.Context, filesystem *mountfs.Filesystem, source *nativezst.Source, store string, enabled func() bool, refresh func(), diagnostics io.Writer) <-chan struct{} {
 	done := make(chan struct{})
 	folder := &nativeZstFolder{
 		filesystem: filesystem, source: source, store: store, diagnostics: diagnostics, refresh: refresh,
-		skipped: make(map[string]nativeZstIdentity),
+		skipped: loadNativeZstSkips(store),
 	}
 	go func() {
 		defer close(done)
@@ -107,6 +218,18 @@ func (z *nativeZstFolder) pass(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	seen := make(map[string]struct{}, len(scan.Folded)+len(scan.Candidates))
+	for _, file := range scan.Folded {
+		seen[file.Path] = struct{}{}
+	}
+	for _, file := range scan.Candidates {
+		seen[file.Path] = struct{}{}
+	}
+	defer func() {
+		if err := z.saveSkips(seen); err != nil {
+			_, _ = fmt.Fprintf(z.diagnostics, "remember Codex .zst files that did not fold: %v\n", err)
+		}
+	}()
 	maintenance, err := storage.BeginMaintenance(ctx, z.store)
 	if err != nil {
 		return err
@@ -120,8 +243,8 @@ func (z *nativeZstFolder) pass(ctx context.Context) error {
 		if restoreAllInProgress(z.store) {
 			return nil
 		}
-		identity := nativeZstIdentity{size: file.Info.Size(), modTime: file.Info.ModTime()}
-		if nativezst.DataReleased(file.Info) || z.skipped[file.Path] == identity {
+		identity := nativeZstIdentityOf(file.Info)
+		if nativezst.DataReleased(file.Info) || z.skips(file.Path, identity) {
 			continue
 		}
 		err := z.filesystem.FinishNativeZst(work, z.source, file)
@@ -140,7 +263,7 @@ func (z *nativeZstFolder) pass(ctx context.Context) error {
 				freed += released
 			}
 			if !nativezst.DataReleased(after) {
-				z.skipped[file.Path] = nativeZstIdentity{size: after.Size(), modTime: after.ModTime()}
+				z.skip(file.Path, nativeZstIdentityOf(after))
 			}
 			continue
 		}
@@ -148,15 +271,14 @@ func (z *nativeZstFolder) pass(ctx context.Context) error {
 			return maintenance.YieldError(work.Err())
 		}
 		if !errors.Is(err, mountfs.ErrNativeZstBusy) {
-			z.skipped[file.Path] = identity
+			z.skip(file.Path, identity)
 			_, _ = fmt.Fprintf(z.diagnostics, "finish folding Codex .zst %s: %v\n", file.Path, err)
 		}
 	}
 	candidates := make([]nativezst.NativeFile, 0, len(scan.Candidates))
 	settledBefore := time.Now().Add(-nativeZstSettle)
 	for _, file := range scan.Candidates {
-		identity := nativeZstIdentity{size: file.Info.Size(), modTime: file.Info.ModTime()}
-		if skipped, ok := z.skipped[file.Path]; ok && skipped == identity {
+		if z.skips(file.Path, nativeZstIdentityOf(file.Info)) {
 			continue
 		}
 		if file.Info.Size() < nativeZstMinimumBytes || nativezst.ChangedAfter(file.Info, settledBefore) {
@@ -190,7 +312,7 @@ func (z *nativeZstFolder) pass(ctx context.Context) error {
 				waiting++
 				continue
 			}
-			z.skipped[file.Path] = nativeZstIdentity{size: file.Info.Size(), modTime: file.Info.ModTime()}
+			z.skip(file.Path, nativeZstIdentityOf(file.Info))
 			if !errors.Is(err, codexzstd.ErrNotReproducible) && !errors.Is(err, nativezst.ErrNotWorthwhile) {
 				_, _ = fmt.Fprintf(z.diagnostics, "fold Codex .zst %s: %v\n", file.Path, err)
 			}
