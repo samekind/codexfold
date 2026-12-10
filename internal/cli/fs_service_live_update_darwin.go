@@ -27,6 +27,9 @@ type FSServiceLiveUpdateResult struct {
 	ReplacementDaemonPID int    `json:"replacement_daemon_pid,omitempty"`
 	MountPreserved       bool   `json:"mount_preserved"`
 	RecoveryBinaryPath   string `json:"recovery_binary_path,omitempty"`
+	// InterruptedFoldingPhase is the folding phase the old daemon was in; the
+	// replacement resumes that cycle's work.
+	InterruptedFoldingPhase string `json:"interrupted_folding_phase,omitempty"`
 }
 
 // The frontend retries a missing backend for ten seconds. Give a verified
@@ -122,9 +125,10 @@ func newFSServiceUpdateDaemonLiveCommand() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				if err := requireIdleEnrollmentForLiveUpdate(store); err != nil {
-					return err
-				}
+				// A cycle in progress is cancelled exactly as turning folding
+				// off cancels it: every step is journaled and the replacement
+				// daemon resumes it, so an update never waits for a cycle.
+				result.InterruptedFoldingPhase = busyEnrollmentPhase(store)
 				before, err := platformServiceStatus(command.Context(), platform, mount, definition)
 				if err != nil {
 					return err
@@ -149,11 +153,6 @@ func newFSServiceUpdateDaemonLiveCommand() *cobra.Command {
 				var replacement service.Status
 				oldDaemonSignaled := false
 				activate := func(expectedSHA string) error {
-					// Staging may take time. If a cycle began meanwhile, roll the
-					// binary path back without interrupting the old daemon.
-					if err := requireIdleEnrollmentForLiveUpdate(store); err != nil {
-						return err
-					}
 					current, err := service.InspectProcessLock(lockPaths.daemon)
 					if err != nil {
 						return err
@@ -224,16 +223,18 @@ func requireLiveDaemonCandidateProtocol(ctx context.Context, candidate string) e
 	return nil
 }
 
-func requireIdleEnrollmentForLiveUpdate(store string) error {
+// busyEnrollmentPhase names the folding phase a live update interrupts, or ""
+// when no cycle is running (or its progress cannot be read).
+func busyEnrollmentPhase(store string) string {
 	progress, err := enroll.LoadProgress(enroll.ProgressPath(store))
 	if err != nil {
-		return fmt.Errorf("cannot prove automatic folding is idle: %w", err)
+		return ""
 	}
 	switch progress.Phase {
 	case enroll.PhaseIdle, enroll.PhaseWaitingReclaim, enroll.PhaseDisabled:
-		return nil
+		return ""
 	default:
-		return fmt.Errorf("automatic folding is %s; wait for it to become idle before replacing the daemon", progress.Phase)
+		return progress.Phase
 	}
 }
 

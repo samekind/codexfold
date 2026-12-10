@@ -2,10 +2,8 @@ package cli
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/samekind/codexfold/internal/codex"
 	"github.com/samekind/codexfold/internal/enroll"
@@ -53,30 +51,20 @@ func TestEnrollmentWriterProbeFailureFailsClosed(t *testing.T) {
 }
 
 func TestEnrollmentPlanBlocksSessionReportedByNativeWriterProbe(t *testing.T) {
-	home, storeDir, nativePath := fsFixture(t, true)
+	home, storeDir, nativeRoot, nativePath := nativeEnrollmentFixture(t, true)
+	key := markCandidatesStable(t, home, nativeRoot, storeDir)[nativePath]
 	oldProbe := enrollmentWriterProbe
 	defer func() { enrollmentWriterProbe = oldProbe }()
 	enrollmentWriterProbe = func(context.Context, []codex.Session) (map[string]bool, error) {
-		return map[string]bool{"session": true}, nil
+		return map[string]bool{key: true}, nil
 	}
 	oldMountProbe := mountHealthProbe
 	mountHealthProbe = func(string) error { return nil }
 	defer func() { mountHealthProbe = oldMountProbe }()
 	allowEnrollmentNamespaceReadiness(t)
-	info, err := os.Stat(nativePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := enroll.SaveObservations(enrollmentObservationPath(storeDir), enroll.Observations{"session": {
-		Path: nativePath, Size: info.Size(), ModTimeUnixNano: info.ModTime().UnixNano(), StableSinceUnixNano: time.Now().Add(-time.Hour).UnixNano(),
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	plan, _, err := buildEnrollmentPlan(context.Background(), enrollmentFlags{
-		codexHome: home, storeDir: storeDir, mountPoint: filepath.Join(home, "mount"),
-		nativeRoot: filepath.Join(home, "fold-native"), canonicalNamespace: true,
-		canary: true, stableFor: time.Nanosecond, batchSize: 1,
-	})
+	flags := nativeEnrollmentFlags(home, storeDir, nativeRoot, 1)
+	flags.canary = true
+	plan, _, err := buildEnrollmentPlan(context.Background(), flags)
 	if err != nil {
 		t.Fatal(err)
 	}

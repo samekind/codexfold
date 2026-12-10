@@ -33,10 +33,16 @@ func startNamespaceRetirement(ctx context.Context, filesystem *mountfs.Filesyste
 		defer close(done)
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
-		previous := ""
+		previous, previousCleanup := "", ""
 		for {
+			// A cleanup that cannot run yet (an open handle on Windows, or a
+			// file that changed and is preserved) must not hold up the rest.
+			if cleanupErr := filesystem.RetryNativeCleanups(); cleanupErr != nil && cleanupErr.Error() != previousCleanup {
+				fmt.Fprintf(diagnostics, "native cleanup: %v\n", cleanupErr)
+				previousCleanup = cleanupErr.Error()
+			}
 			err := filesystem.RetireReplacedFiles(ctx)
-			if err == nil && enabled() {
+			if err == nil && enabled() && !restoreAllInProgress(store) {
 				err = filesystem.FoldNativeReplacements(ctx, func(ctx context.Context, source, id string) (*vfs.Session, io.Closer, error) {
 					return prepareNamespaceReplacement(ctx, store, source, id)
 				})
@@ -90,10 +96,11 @@ func prepareNamespaceReplacement(ctx context.Context, store, source, id string) 
 		resolver.Close()
 		return nil, nil, err
 	}
-	session, err = vfs.OpenSession(ctx, vfs.SessionOptions{Root: store, ManifestPath: result.ManifestPath, Manifest: manifest, Reader: mountfs.NamespaceReader(store, resolver), NativeSnapshot: snapshot})
+	reader := newRefreshingObjectReader(store, mountfs.NamespaceReader(store, resolver), resolver)
+	session, err = vfs.OpenSession(ctx, vfs.SessionOptions{Root: store, ManifestPath: result.ManifestPath, Manifest: manifest, Reader: reader, NativeSnapshot: snapshot})
 	if err != nil {
-		resolver.Close()
+		_ = reader.Close()
 		return nil, nil, err
 	}
-	return session, resolver, nil
+	return session, reader, nil
 }

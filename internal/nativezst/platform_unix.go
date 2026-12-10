@@ -24,6 +24,32 @@ func ReadMarker(path string) (Marker, bool, error) {
 	return marker, true, err
 }
 
+// readMarkerFile reports the marker of the open file itself, so a caller
+// that acts on the handle cannot be handed another file's marker by a rename.
+func readMarkerFile(file *os.File) (Marker, bool, error) {
+	buffer := make([]byte, maxMarkerBytes)
+	n, err := unix.Fgetxattr(int(file.Fd()), MarkerAttribute, buffer)
+	if err != nil {
+		if missingAttribute(err) {
+			return Marker{}, false, nil
+		}
+		return Marker{}, false, &os.PathError{Op: "fgetxattr", Path: file.Name(), Err: err}
+	}
+	marker, err := decodeMarker(buffer[:n])
+	return marker, true, err
+}
+
+// openNoFollow opens a native file for writing, refusing a symlink.
+func openNoFollow(path string) (*os.File, error) {
+	// O_NONBLOCK: a FIFO put in a file's place must not block the open; it
+	// changes nothing for a regular file, which callers check with fstat.
+	return os.OpenFile(path, os.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+}
+
+func openReadNoFollow(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+}
+
 func writeMarker(file *os.File, marker Marker) error {
 	data, err := marker.encode()
 	if err != nil {

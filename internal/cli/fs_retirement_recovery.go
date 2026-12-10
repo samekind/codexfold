@@ -204,7 +204,7 @@ func recoverCanonicalRetirementsWithOptions(
 	// transactions trust their durable ACK and can finish while SQLite is
 	// temporarily unavailable; they never use metadata loss as compensation.
 	if requiresCodexSnapshot {
-		if _, err := codex.LoadSessions(home); err != nil {
+		if _, err := managedRouteLoader(mount, store)(home); err != nil {
 			return result, fmt.Errorf("load Codex metadata before retirement recovery: %w", err)
 		}
 	}
@@ -240,7 +240,7 @@ func recoverCanonicalRetirementsWithOptions(
 	}
 	var sessions []codex.Session
 	if requiresCodexSnapshot {
-		sessions, err = codex.LoadSessions(home)
+		sessions, err = managedRouteLoader(mount, store)(home)
 		if err != nil {
 			return result, fmt.Errorf("reload Codex metadata under retirement recovery lock: %w", err)
 		}
@@ -314,7 +314,7 @@ func recoverCanonicalRetirementsWithOptions(
 		}
 		var freshSessions []codex.Session
 		if !plan.Acknowledged {
-			freshSessions, err = codex.LoadSessions(home)
+			freshSessions, err = managedRouteLoader(mount, store)(home)
 			if err != nil {
 				return result, fmt.Errorf("refresh Codex metadata before retirement mutation %s: %w", plan.Pending.SessionID, err)
 			}
@@ -1171,7 +1171,7 @@ func completeCanonicalRetirement(
 		return true, restoreCanonicalRetirement(ctx, store, nativeRoot, plan, hook)
 	}
 	if !plan.Acknowledged {
-		current, err := canonicalRetirementRouteStillMatches(home, mount, plan.Pending.SessionID, plan.Request.Route)
+		current, err := canonicalRetirementRouteStillMatches(home, mount, store, plan.Pending.SessionID, plan.Request.Route)
 		if err != nil {
 			return false, err
 		}
@@ -1186,7 +1186,7 @@ func completeCanonicalRetirement(
 		}
 		if !plan.Acknowledged {
 			plan.Restore = canonicalRetirementPlanRequiresRestore(plan)
-			current, err = canonicalRetirementRouteStillMatches(home, mount, plan.Pending.SessionID, plan.Request.Route)
+			current, err = canonicalRetirementRouteStillMatches(home, mount, store, plan.Pending.SessionID, plan.Request.Route)
 			if err != nil {
 				return false, err
 			}
@@ -1282,8 +1282,8 @@ func canonicalRetirementPlanRequiresRestore(plan *canonicalRetirementPlan) bool 
 	return !plan.Acknowledged && (plan.Rejected || !plan.StateProof.RequestBindingMatches || plan.StateProof.State.Generation == plan.Request.Generation+1 || !plan.RouteMatches || !plan.TargetMatches)
 }
 
-func canonicalRetirementRouteStillMatches(home string, mount string, sessionID string, expectedRoute string) (bool, error) {
-	sessions, err := codex.LoadSessions(home)
+func canonicalRetirementRouteStillMatches(home string, mount string, store string, sessionID string, expectedRoute string) (bool, error) {
+	sessions, err := managedRouteLoader(mount, store)(home)
 	if err != nil {
 		return false, fmt.Errorf("refresh Codex metadata before retirement completion: %w", err)
 	}
@@ -1463,7 +1463,7 @@ func revalidateCanonicalRetirementPlan(home string, store string, mount string, 
 	if acknowledgement.Acknowledged {
 		targetMatches = true
 	} else {
-		sessions, err := codex.LoadSessions(home)
+		sessions, err := managedRouteLoader(mount, store)(home)
 		if err != nil {
 			return fmt.Errorf("refresh Codex metadata at retirement mutation boundary: %w", err)
 		}

@@ -449,3 +449,47 @@ func validManagedSnapshot() Snapshot {
 		ObservationSequence: 1,
 	}
 }
+
+func TestReadRetriesWhenThePublisherReplacesTheFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "status", "supervisor.json")
+	if err := Write(path, Snapshot{Component: "supervisor", State: "healthy"}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	writerErr := make(chan error, 1)
+	go func() {
+		defer close(writerErr)
+		for generation := uint64(1); ; generation++ {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			if err := Write(path, Snapshot{Component: "supervisor", State: "healthy", Generation: generation}); err != nil {
+				writerErr <- err
+				return
+			}
+		}
+	}()
+	deadline := time.Now().Add(time.Second)
+	reads := 0
+	for time.Now().Before(deadline) {
+		snapshot, err := Read(path)
+		if err != nil {
+			close(done)
+			t.Fatalf("read %d failed while the file was being replaced: %v", reads, err)
+		}
+		if snapshot.Component != "supervisor" || snapshot.State != "healthy" {
+			close(done)
+			t.Fatalf("read %d returned %#v", reads, snapshot)
+		}
+		reads++
+	}
+	close(done)
+	if err := <-writerErr; err != nil {
+		t.Fatal(err)
+	}
+	if reads == 0 {
+		t.Fatal("no read completed")
+	}
+}

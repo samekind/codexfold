@@ -304,7 +304,10 @@ func TestNativeFSKitServerShutdownNeverServesNotFoundFromTornDownRoutes(t *testi
 	var client *fskitproto.Client
 	var dialErr error
 	for time.Now().Before(deadline) {
-		client, dialErr = fskitproto.DialResource(options.ResourcePath, 100*time.Millisecond)
+		// The dial timeout is also every call's deadline; a multi-megabyte
+		// read under the race detector on a busy runner needs more than a
+		// fraction of a second.
+		client, dialErr = fskitproto.DialResource(options.ResourcePath, 5*time.Second)
 		if dialErr == nil {
 			break
 		}
@@ -1020,7 +1023,10 @@ func startNativeFSKitTestServerGeneration(t *testing.T, filesystem *Filesystem, 
 			t.Fatalf("FSKit test server exited during startup: %v", serveErr)
 		default:
 		}
-		client, dialErr = fskitproto.DialResource(options.ResourcePath, 100*time.Millisecond)
+		// The dial timeout is also every call's deadline; a multi-megabyte
+		// read under the race detector on a busy runner needs more than a
+		// fraction of a second.
+		client, dialErr = fskitproto.DialResource(options.ResourcePath, 5*time.Second)
 		if dialErr == nil {
 			break
 		}

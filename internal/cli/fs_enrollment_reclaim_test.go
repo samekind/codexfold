@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -83,10 +84,11 @@ func TestEnrollmentReclaimProgressWaitsForMaintenance(t *testing.T) {
 			name = "success"
 		}
 		t.Run(name, func(t *testing.T) {
-			home, store, rollout := fsFixture(t, true)
+			home, store, nativeRoot, rollout := nativeEnrollmentFixture(t, true)
 			allowEnrollmentWriterProbe(t)
 			allowEnrollmentNamespaceReadiness(t)
-			saveEnrollmentObservations(t, store, map[string]string{"session": rollout})
+			markCandidatesStable(t, home, nativeRoot, store)
+			fakeEnrollmentDaemon(t, nil)
 			oldProbe, oldRunner := mountHealthProbe, runEnrollmentCommand
 			oldDiscover, oldGC := discoverEnrollmentSessionStates, runEnrollmentStorageGC
 			t.Cleanup(func() {
@@ -126,22 +128,21 @@ func TestEnrollmentReclaimProgressWaitsForMaintenance(t *testing.T) {
 				}
 				return storage.StorageGCResult{RemovedCount: 1}, nil
 			}
-			result, err := applyEnrollmentCycle(context.Background(), enrollmentFlags{
-				codexHome: home, storeDir: store, mountPoint: filepath.Join(home, "mount"),
-				nativeRoot: filepath.Join(home, "fold-native"), canonicalNamespace: true,
-				stableFor: time.Nanosecond, batchSize: 1,
-			}, enrollmentApplyHooks{onProgress: func(done, total int) { points = append(points, [2]int{done, total}) }})
+			result, err := applyEnrollmentCycle(context.Background(), nativeEnrollmentFlags(home, store, nativeRoot, 1),
+				enrollmentApplyHooks{onProgress: func(done, total int) { points = append(points, [2]int{done, total}) }})
 			if result.Apply.Applied != 1 {
 				t.Fatalf("applied=%d", result.Apply.Applied)
 			}
-			wantLast := 8
+			// One daemon enrollment, pack build, pack verification and the final
+			// doctor (4), then native retirement, loose retirement and GC (3).
+			wantLast := 7
 			if failure == "busy" {
-				wantLast = 7
+				wantLast = 6
 				if err != nil || !result.Maintenance.ReclaimDeferred {
 					t.Fatalf("live writer should defer cleanup, result=%+v err=%v", result, err)
 				}
 			} else if failure != "" {
-				wantLast = 7
+				wantLast = 6
 				if err == nil || !strings.Contains(err.Error(), "injected maintenance failure") {
 					t.Fatalf("missing maintenance error: %v", err)
 				}
@@ -149,11 +150,11 @@ func TestEnrollmentReclaimProgressWaitsForMaintenance(t *testing.T) {
 				t.Fatal(err)
 			}
 			var want [][2]int
-			for done := 0; done <= 5; done++ {
-				want = append(want, [2]int{done, 8})
+			for done := 0; done <= 4; done++ {
+				want = append(want, [2]int{done, 7})
 			}
-			for done := 5; done <= wantLast; done++ {
-				want = append(want, [2]int{done, 8})
+			for done := 4; done <= wantLast; done++ {
+				want = append(want, [2]int{done, 7})
 			}
 			if !reflect.DeepEqual(points, want) {
 				t.Fatalf("progress=%v, want=%v", points, want)
@@ -364,11 +365,18 @@ func TestEnrollmentReclaimRetriesCollectionWithoutNativeSnapshots(t *testing.T) 
 	}
 }
 
-func TestEnrollmentReclaimsEvenWhenAMigrationFails(t *testing.T) {
-	home, store, rollout := fsFixture(t, true)
+func TestEnrollmentLeavesTheStoreAloneWhenTheDaemonEnrolsNothing(t *testing.T) {
+	home, store, nativeRoot, rollout := nativeEnrollmentFixture(t, true)
 	allowEnrollmentWriterProbe(t)
 	allowEnrollmentNamespaceReadiness(t)
-	saveEnrollmentObservations(t, store, map[string]string{"session": rollout})
+	markCandidatesStable(t, home, nativeRoot, store)
+	before, err := os.ReadFile(rollout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeEnrollmentDaemon(t, func(request enrollmentRequest) enrollmentResult {
+		return enrollmentResult{ID: request.ID, Route: request.Route, Error: "retained canonical snapshot already exists"}
+	})
 	oldProbe, oldRunner := mountHealthProbe, runEnrollmentCommand
 	oldDiscover, oldGC := discoverEnrollmentSessionStates, runEnrollmentStorageGC
 	t.Cleanup(func() {
@@ -377,53 +385,36 @@ func TestEnrollmentReclaimsEvenWhenAMigrationFails(t *testing.T) {
 	})
 	mountHealthProbe = func(string) error { return nil }
 	discoverEnrollmentSessionStates = func(string) ([]vfs.SessionState, error) {
-		return []vfs.SessionState{{SessionID: "session", NativeSnapshot: vfs.NativeFile{Path: rollout}}}, nil
+		t.Fatal("nothing was enrolled; there is nothing new to reclaim")
+		return nil, nil
 	}
-	var maintenanceCalls []string
 	runEnrollmentCommand = func(_ context.Context, args []string) error {
-		if len(args) > 1 && args[0] == "fs" && args[1] == "migrate" {
-			return errors.New("retained canonical snapshot already exists")
-		}
-		if len(args) > 1 && (args[1] == "retire-native" || args[1] == "retire-loose") {
-			maintenanceCalls = append(maintenanceCalls, args[1])
-		}
+		t.Fatalf("nothing was enrolled; command %v must not run", args)
 		return nil
 	}
 	runEnrollmentStorageGC = func(context.Context, string) (storage.StorageGCResult, error) {
-		maintenanceCalls = append(maintenanceCalls, "gc")
-		return storage.StorageGCResult{RemovedCount: 1}, nil
+		t.Fatal("nothing was enrolled; GC must not run")
+		return storage.StorageGCResult{}, nil
 	}
 
-	result, err := applyEnrollmentCycle(context.Background(), enrollmentFlags{
-		codexHome: home, storeDir: store, mountPoint: filepath.Join(home, "mount"),
-		nativeRoot: filepath.Join(home, "fold-native"), canonicalNamespace: true,
-		stableFor: time.Nanosecond, batchSize: 1,
-	}, enrollmentApplyHooks{})
-
+	result, err := applyEnrollmentCycle(context.Background(), nativeEnrollmentFlags(home, store, nativeRoot, 1), enrollmentApplyHooks{})
 	if err == nil || !strings.Contains(err.Error(), "retained canonical snapshot already exists") {
-		t.Fatalf("a session that cannot be routed must still be reported: %v", err)
+		t.Fatalf("a file the daemon could not enrol must still be reported: %v", err)
 	}
 	if result.Apply.Applied != 0 {
 		t.Fatalf("applied=%d, want 0", result.Apply.Applied)
 	}
-	// The pack build earlier in the cycle has already written a new generation.
-	// Skipping reclamation because one session is stuck leaves the store larger
-	// than it started, every cycle, for as long as that session stays stuck. What
-	// does wait for a clean cycle is deleting the user's original.
-	if !reflect.DeepEqual(maintenanceCalls, []string{"retire-loose", "gc"}) {
-		t.Fatalf("reclamation did not run after a failed migration: %v", maintenanceCalls)
-	}
-	if result.Maintenance.NativeRetired != 0 || result.Maintenance.NativeDeferred == 0 {
-		t.Fatalf("native retirement must wait for a clean cycle: %+v", result.Maintenance)
+	if data, err := os.ReadFile(rollout); err != nil || !bytes.Equal(data, before) {
+		t.Fatalf("native file changed: bytes=%d err=%v", len(data), err)
 	}
 }
 
 func TestEnrollmentFoldsTheRestWhenOneSessionCannotBeFolded(t *testing.T) {
-	home, store, rollout := fsFixture(t, true)
-	second := addEnrollmentFixtureSession(t, home, "second", 0)
+	home, store, nativeRoot, _ := nativeEnrollmentFixture(t, true)
+	addNativeEnrollmentCandidate(t, nativeRoot, "second", nil)
 	allowEnrollmentWriterProbe(t)
 	allowEnrollmentNamespaceReadiness(t)
-	saveEnrollmentObservations(t, store, map[string]string{"session": rollout, "second": second})
+	markCandidatesStable(t, home, nativeRoot, store)
 	oldProbe, oldRunner := mountHealthProbe, runEnrollmentCommand
 	oldDiscover, oldGC := discoverEnrollmentSessionStates, runEnrollmentStorageGC
 	t.Cleanup(func() {
@@ -438,36 +429,71 @@ func TestEnrollmentFoldsTheRestWhenOneSessionCannotBeFolded(t *testing.T) {
 
 	// One rollout is unreadable — torn JSONL, say. Every later cycle would
 	// select it again, so aborting here stops folding for good.
-	var foldedIDs, migratedIDs []string
+	var committed []string
+	requests := fakeEnrollmentDaemon(t, func(request enrollmentRequest) enrollmentResult {
+		if strings.HasSuffix(request.Route, "rollout-second.jsonl") {
+			return enrollmentResult{ID: request.ID, Route: request.Route, Error: "native rollout is not eligible for transparent routing: line 151653 is not valid JSON"}
+		}
+		committed = append(committed, request.Route)
+		return enrollmentResult{ID: request.ID, Route: request.Route, Committed: true}
+	})
+	packBuilds := 0
 	runEnrollmentCommand = func(_ context.Context, args []string) error {
-		switch {
-		case args[0] == "fold":
-			if args[1] == "second" {
-				return errors.New("native rollout is not eligible for transparent routing: line 151653 is not valid JSON")
-			}
-			foldedIDs = append(foldedIDs, args[1])
-		case len(args) > 1 && args[0] == "fs" && args[1] == "migrate":
-			migratedIDs = append(migratedIDs, args[2])
+		if len(args) > 1 && args[0] == "pack" && args[1] == "build" {
+			packBuilds++
 		}
 		return nil
 	}
 
-	result, err := applyEnrollmentCycle(context.Background(), enrollmentFlags{
-		codexHome: home, storeDir: store, mountPoint: filepath.Join(home, "mount"),
-		nativeRoot: filepath.Join(home, "fold-native"), canonicalNamespace: true,
-		stableFor: time.Nanosecond, batchSize: 2,
-	}, enrollmentApplyHooks{})
+	result, err := applyEnrollmentCycle(context.Background(), nativeEnrollmentFlags(home, store, nativeRoot, 2), enrollmentApplyHooks{})
 
 	if err == nil || !strings.Contains(err.Error(), "not valid JSON") {
-		t.Fatalf("the unfoldable session must still be reported: %v", err)
+		t.Fatalf("the unfoldable file must still be reported: %v", err)
 	}
-	if !reflect.DeepEqual(foldedIDs, []string{"session"}) {
-		t.Fatalf("folded = %v, want the healthy session to be folded anyway", foldedIDs)
+	if len(*requests) != 2 || !reflect.DeepEqual(committed, []string{"/archived_sessions/rollout-session.jsonl"}) {
+		t.Fatalf("committed = %v of %d requests, want the healthy file enrolled anyway", committed, len(*requests))
 	}
-	if !reflect.DeepEqual(migratedIDs, []string{"session"}) {
-		t.Fatalf("migrated = %v; only what actually folded may be migrated", migratedIDs)
+	if packBuilds != 1 || result.Apply.Applied != 1 {
+		t.Fatalf("pack builds = %d, applied = %d, want 1 and 1", packBuilds, result.Apply.Applied)
 	}
-	if result.Apply.Applied != 1 {
-		t.Fatalf("applied = %d, want 1", result.Apply.Applied)
+}
+
+// An older build could reuse a deleted id for a later file, leaving a state
+// pinned to the deletion. Maintenance must leave it alone instead of failing
+// every cycle on it, and still retire the snapshots of live sessions.
+func TestEnrollmentMaintenanceSkipsDeletedSessionIDs(t *testing.T) {
+	home, store, _, rollout := nativeEnrollmentFixture(t, true)
+	oldRunner, oldDiscover, oldDeletions, oldGC := runEnrollmentCommand, discoverEnrollmentSessionStates, discoverEnrollmentSessionDeletions, runEnrollmentStorageGC
+	t.Cleanup(func() {
+		runEnrollmentCommand, discoverEnrollmentSessionStates, discoverEnrollmentSessionDeletions, runEnrollmentStorageGC = oldRunner, oldDiscover, oldDeletions, oldGC
+	})
+	discoverEnrollmentSessionStates = func(string) ([]vfs.SessionState, error) {
+		return []vfs.SessionState{
+			{SessionID: "live", NativeSnapshot: vfs.NativeFile{Path: rollout}},
+			{SessionID: "deleted", NativeSnapshot: vfs.NativeFile{Path: rollout}},
+		}, nil
+	}
+	discoverEnrollmentSessionDeletions = func(string) ([]vfs.SessionDeletion, error) {
+		return []vfs.SessionDeletion{{SessionID: "deleted"}}, nil
+	}
+	var retired []string
+	runEnrollmentCommand = func(_ context.Context, args []string) error {
+		if len(args) > 2 && args[1] == "retire-native" {
+			retired = append(retired, args[2])
+			if args[2] == "deleted" {
+				return errors.New("retirement request checkpoint is not in the current state lineage")
+			}
+		}
+		return nil
+	}
+	runEnrollmentStorageGC = func(context.Context, string) (storage.StorageGCResult, error) {
+		return storage.StorageGCResult{}, nil
+	}
+	result, err := runEnrollmentMaintenance(context.Background(), home, store, 0, true)
+	if err != nil {
+		t.Fatalf("maintenance failed on a deleted id: %v", err)
+	}
+	if !reflect.DeepEqual(retired, []string{"live"}) || result.NativeRetired != 1 || result.NativeCandidates != 1 {
+		t.Fatalf("retired=%v result=%+v", retired, result)
 	}
 }

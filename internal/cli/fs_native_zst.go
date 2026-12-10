@@ -91,6 +91,18 @@ func (z *nativeZstFolder) report(err error) {
 }
 
 func (z *nativeZstFolder) pass(ctx context.Context) error {
+	// The gate is held for the whole pass and the restore marker is checked
+	// only once it is taken: restore-all waits for the gate after writing its
+	// marker, so nothing it has seen restored is folded again behind it.
+	gate, ok, err := nativezst.TryGate(z.store)
+	if err != nil || !ok {
+		return err
+	}
+	defer gate.Close()
+	if restoreAllInProgress(z.store) {
+		// Everything is being turned back into ordinary files.
+		return nil
+	}
 	scan, err := z.filesystem.ScanNativeZst(ctx)
 	if err != nil {
 		return err
@@ -105,6 +117,9 @@ func (z *nativeZstFolder) pass(ctx context.Context) error {
 	var converted, finished, waiting int
 	var freed, stored int64
 	for _, file := range scan.Folded {
+		if restoreAllInProgress(z.store) {
+			return nil
+		}
 		identity := nativeZstIdentity{size: file.Info.Size(), modTime: file.Info.ModTime()}
 		if nativezst.DataReleased(file.Info) || z.skipped[file.Path] == identity {
 			continue
@@ -154,7 +169,7 @@ func (z *nativeZstFolder) pass(ctx context.Context) error {
 	deadline := time.Now().Add(nativeZstPassBudget)
 	var passErr error
 	for _, file := range candidates {
-		if time.Now().After(deadline) {
+		if time.Now().After(deadline) || restoreAllInProgress(z.store) {
 			break
 		}
 		prepared, err := nativezst.Prepare(work, z.source, file.Path)
@@ -181,6 +196,12 @@ func (z *nativeZstFolder) pass(ctx context.Context) error {
 			}
 			continue
 		}
+		// Re-check right before the step that releases the file's blocks: a
+		// restore-all that began during Prepare must find nothing new folded.
+		if restoreAllInProgress(z.store) {
+			nativezst.Discard(prepared)
+			break
+		}
 		if err := z.filesystem.ConvertNativeZst(z.store, prepared); err != nil {
 			if !errors.Is(err, nativezst.ErrMarkerKept) {
 				nativezst.Discard(prepared)
@@ -204,7 +225,7 @@ func (z *nativeZstFolder) pass(ctx context.Context) error {
 		}
 	}
 	if passErr == nil && time.Since(z.lastSweep) >= nativeZstSweepEvery {
-		result, err := nativezst.Sweep(work, z.store, scan, time.Now())
+		result, err := nativezst.Sweep(work, z.store, z.source, scan, time.Now())
 		if err != nil {
 			return errors.Join(passErr, err)
 		}
@@ -320,24 +341,39 @@ func newFSNativeZstRestoreCommand() *cobra.Command {
 			// taking it for a conversion interrupted after its marker.
 			if control, err := enroll.LoadControl(enroll.ControlPath(store)); err != nil {
 				return err
-			} else if control.Enabled && apply {
+			} else if control.Enabled && apply && !restoreAllInProgress(store) {
+				// restore-all pauses the service's folding with its marker.
 				return errors.New("automatic folding is enabled; turn it off before restoring folded .zst files")
 			}
-			paths := args
-			if all {
-				scan, err := nativezst.ScanNative(command.Context(), root)
+			source := nativezst.NewSource(store, storePacks{})
+			defer source.Close()
+			if apply {
+				// Wait out a fold pass already running.
+				gate, err := nativezst.WaitGate(command.Context(), store)
 				if err != nil {
 					return err
 				}
-				paths = paths[:0]
-				for _, file := range scan.Folded {
-					paths = append(paths, file.Path)
+				defer gate.Close()
+			}
+			paths := args
+			if all {
+				if apply {
+					// A converted file that lost its marker is restorable once
+					// the journal has put the marker back.
+					if _, err := nativezst.RepairLostMarkers(command.Context(), store, root, source); err != nil {
+						return err
+					}
 				}
+				outstanding, err := nativezst.FindOutstanding(command.Context(), store, root, source)
+				if err != nil {
+					return err
+				}
+				// Every marked file counts, whatever it was renamed to.
+				paths = append(paths[:0], outstanding.Marked...)
+				paths = append(paths, outstanding.LostMarkers...)
 			}
 			status := FSNativeZstStatus{NativeRoot: root, Supported: codexzstd.Supported()}
 			if apply {
-				source := nativezst.NewSource(store, storePacks{})
-				defer source.Close()
 				for _, path := range paths {
 					if err := nativezst.Restore(command.Context(), source, path); err != nil {
 						status.Failures = append(status.Failures, fmt.Sprintf("%s: %v", path, err))

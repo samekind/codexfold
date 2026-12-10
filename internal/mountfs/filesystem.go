@@ -193,6 +193,9 @@ type Filesystem struct {
 	pendingManagedUnlinks          map[string]string
 	publishingManagedDeletions     map[string]struct{}
 	deletedManagedSessions         map[string]struct{}
+	stalePending                   []string
+	foldPaused                     func() bool
+	preparedDiscard                func(string) error
 	nativeZst                      *nativezst.Source
 }
 
@@ -1940,6 +1943,15 @@ func (f *Filesystem) Rename(oldName string, newName string) syscall.Errno {
 		f.pendingManagedUnlinks[newPath] = sessionID
 		f.deletedManagedSessions[sessionID] = struct{}{}
 		f.retained[oldPath] = sessionID
+		if f.namespaceStore != "" {
+			// Deletion authority names oldPath; the temporary open-unlink name
+			// must never become the route a restart or purge compares against.
+			n := f.cloneManagedNamespaceLocked()
+			hideManagedName(&n, sessionID, oldPath)
+			if err := f.publishManagedNamespaceLocked(n); err != nil {
+				f.managedNamespace = n
+			}
+		}
 	} else if err := moveManagedXattrCarrier(f.nativeRoot, oldPath, newPath); err != nil {
 		f.mu.Unlock()
 		return errnoFor(err)
@@ -2010,11 +2022,9 @@ func (f *Filesystem) Unlink(name string) syscall.Errno {
 		delete(f.sessions, sessionID)
 		delete(f.owners, sessionID)
 		delete(f.nativeFirst, sessionID)
-		if _, ok := f.managedNamespace.Names[sessionID]; ok {
+		if f.namespaceStore != "" {
 			n := f.cloneManagedNamespaceLocked()
-			entry := n.Names[sessionID]
-			entry.Path = ""
-			n.Names[sessionID] = entry
+			hideManagedName(&n, sessionID, cleaned)
 			// The deletion publisher is already durable. A metadata-sync error
 			// cannot authorize rediscovery of that deleted inode.
 			if err := f.publishManagedNamespaceLocked(n); err != nil {

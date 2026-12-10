@@ -96,19 +96,22 @@ func TestLiveDaemonBinaryUpdateRestoresOldBeforeRestartOnFailure(t *testing.T) {
 	}
 }
 
-func TestLiveDaemonUpdateRefusesToInterruptBackgroundMutation(t *testing.T) {
+func TestLiveDaemonUpdateReportsTheFoldingPhaseItInterrupts(t *testing.T) {
 	store := t.TempDir()
-	if err := requireIdleEnrollmentForLiveUpdate(store); err == nil {
-		t.Fatal("missing progress was accepted as an idle service")
+	if phase := busyEnrollmentPhase(store); phase != "" {
+		t.Fatalf("missing progress reported a busy phase %q", phase)
 	}
 	path := enroll.ProgressPath(store)
-	for _, phase := range []string{enroll.PhasePacking, enroll.PhaseReclaiming, enroll.PhaseIdle} {
+	for _, phase := range []string{enroll.PhasePacking, enroll.PhaseReclaiming, enroll.PhaseIdle, enroll.PhaseWaitingReclaim} {
 		if err := enroll.SaveProgress(path, enroll.Progress{Phase: phase, UpdatedAt: time.Now()}); err != nil {
 			t.Fatal(err)
 		}
-		err := requireIdleEnrollmentForLiveUpdate(store)
-		if (err == nil) != (phase == enroll.PhaseIdle) {
-			t.Fatalf("phase=%s error=%v", phase, err)
+		want := phase
+		if phase == enroll.PhaseIdle || phase == enroll.PhaseWaitingReclaim {
+			want = ""
+		}
+		if got := busyEnrollmentPhase(store); got != want {
+			t.Fatalf("phase=%s reported %q", phase, got)
 		}
 	}
 }

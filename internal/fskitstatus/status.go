@@ -342,11 +342,33 @@ func Write(path string, snapshot Snapshot) error {
 	return nil
 }
 
+// errStatusReplaced reports that a publisher replaced the status file while it
+// was being read. Publication renames a complete file into place, so the next
+// attempt reads the newer one.
+var errStatusReplaced = errors.New("FSKit status was replaced while it was read")
+
+// readAttempts bounds how often Read starts over after a concurrent replace.
+// Publishers rewrite each file about once a second, so two attempts nearly
+// always suffice.
+const readAttempts = 8
+
 func Read(path string) (Snapshot, error) {
 	if !filepath.IsAbs(path) {
 		return Snapshot{}, errors.New("absolute FSKit status path is required")
 	}
 	path = filepath.Clean(path)
+	var err error
+	for attempt := 0; attempt < readAttempts; attempt++ {
+		var snapshot Snapshot
+		snapshot, err = readOnce(path)
+		if !errors.Is(err, errStatusReplaced) {
+			return snapshot, err
+		}
+	}
+	return Snapshot{}, err
+}
+
+func readOnce(path string) (Snapshot, error) {
 	directoryPath := filepath.Dir(path)
 	directory, err := openAbsoluteDirectoryNoFollow(directoryPath, false)
 	if err != nil {
@@ -376,7 +398,7 @@ func Read(path string) (Snapshot, error) {
 	}
 	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
 		_ = file.Close()
-		return Snapshot{}, errors.New("FSKit status changed while it was opened")
+		return Snapshot{}, fmt.Errorf("%w: it changed while it was opened", errStatusReplaced)
 	}
 	payload, readErr := io.ReadAll(io.LimitReader(file, maximumStatusFileBytes+1))
 	closedErr := file.Close()
@@ -391,7 +413,7 @@ func Read(path string) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	if !after.Mode().IsRegular() || !os.SameFile(opened, after) || after.Size() != int64(len(payload)) || !after.ModTime().Equal(opened.ModTime()) {
-		return Snapshot{}, errors.New("FSKit status changed while it was read")
+		return Snapshot{}, errStatusReplaced
 	}
 	if err := verifyDirectoryPath(directoryPath, directory); err != nil {
 		return Snapshot{}, err

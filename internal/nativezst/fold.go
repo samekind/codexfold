@@ -290,7 +290,7 @@ func Convert(store string, prepared Prepared) error {
 	}
 	// From here the file is bound to its manifest: whatever happens, the
 	// manifest must stay.
-	if err := releaseBlocks(file, current.Size()); err != nil {
+	if err := releaseFileBlocks(file, current.Size()); err != nil {
 		return errors.Join(err, ErrMarkerKept)
 	}
 	if err := durableSync(file); err != nil {
@@ -327,7 +327,7 @@ func FinishRelease(path string, info os.FileInfo) error {
 		return errors.Join(err, ErrChanged)
 	}
 	accessTime, modifyTime := fileTimes(current)
-	if err := releaseBlocks(file, current.Size()); err != nil {
+	if err := releaseFileBlocks(file, current.Size()); err != nil {
 		return err
 	}
 	if err := durableSync(file); err != nil {
@@ -339,8 +339,19 @@ func FinishRelease(path string, info os.FileInfo) error {
 // Restore writes the original .zst bytes back into a folded file and removes
 // its marker. Until the marker is gone the mount keeps serving from the
 // store, so an interrupted restore is still read correctly and can be rerun.
+// releaseFileBlocks is releaseBlocks; tests replace it to leave extents
+// allocated the way APFS sometimes does.
+var releaseFileBlocks = releaseBlocks
+
 func Restore(ctx context.Context, source *Source, path string) error {
-	marker, folded, err := ReadMarker(path)
+	// The marker is read from the open handle: content is written only into
+	// the file that carries it, whatever is renamed over path meanwhile.
+	file, err := openNoFollow(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	marker, folded, err := readMarkerFile(file)
 	if err != nil {
 		return err
 	}
@@ -352,14 +363,12 @@ func Restore(ctx context.Context, source *Source, path string) error {
 		return err
 	}
 	defer stream.Close()
-	file, err := os.OpenFile(path, os.O_RDWR, 0)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
 		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
 	}
 	if info.Size() != marker.EncodedBytes {
 		return fmt.Errorf("%s is %d bytes, its marker records %d", path, info.Size(), marker.EncodedBytes)

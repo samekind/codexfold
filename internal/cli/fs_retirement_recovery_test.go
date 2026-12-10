@@ -210,30 +210,15 @@ func TestCanonicalRetirementRecoveryRestoresWhenCodexNoLongerAuthorizesRetiremen
 		mutate func(*testing.T, retirementRecoveryFixture)
 	}{
 		{
-			name: "session missing from DB snapshot",
+			name: "session hidden in the namespace",
 			mutate: func(t *testing.T, fixture retirementRecoveryFixture) {
-				db := openRetirementRecoveryDB(t, fixture.home)
-				if _, err := db.Exec(`delete from threads where id = ?`, fixture.sessionID); err != nil {
-					_ = db.Close()
-					t.Fatal(err)
-				}
-				if err := db.Close(); err != nil {
-					t.Fatal(err)
-				}
+				setManagedRouteForTest(t, fixture.store, fixture.sessionID, "")
 			},
 		},
 		{
 			name: "route changed",
 			mutate: func(t *testing.T, fixture retirementRecoveryFixture) {
-				db := openRetirementRecoveryDB(t, fixture.home)
-				changed := filepath.Join(fixture.home, "archived_sessions", "different.jsonl")
-				if _, err := db.Exec(`update threads set rollout_path = ? where id = ?`, changed, fixture.sessionID); err != nil {
-					_ = db.Close()
-					t.Fatal(err)
-				}
-				if err := db.Close(); err != nil {
-					t.Fatal(err)
-				}
+				setManagedRouteForTest(t, fixture.store, fixture.sessionID, "/archived_sessions/different.jsonl")
 			},
 		},
 	}
@@ -300,11 +285,8 @@ func TestCanonicalRetirementRecoveryRevalidatesRouteAndTargetAtMutationBoundary(
 				if err := errors.Join(writeErr, closeErr); err != nil {
 					return err
 				}
-				db := openRetirementRecoveryDB(t, fixture.home)
-				defer db.Close()
-				changed := filepath.Join(fixture.home, "archived_sessions", filepath.Base(fixture.sourcePath))
-				_, updateErr := db.Exec(`update threads set rollout_path = ? where id = ?`, changed, fixture.sessionID)
-				return updateErr
+				setManagedRouteForTest(t, fixture.store, fixture.sessionID, "/archived_sessions/"+filepath.Base(fixture.sourcePath))
+				return nil
 			},
 		)
 		if err != nil || result.Completed != 1 || result.Restored != 0 {
@@ -933,20 +915,20 @@ func TestCanonicalRetirementRecoveryKeepsRequestUntilOwnerHandoffCompletes(t *te
 	})
 }
 
-func TestCanonicalRetirementRecoveryRequiresCompleteCodexSnapshotBeforeMutation(t *testing.T) {
+// Codex's thread index is not consulted: retirement recovery completes from
+// CodexFold's own records even when state_5.sqlite is gone.
+func TestCanonicalRetirementRecoveryCompletesWithoutCodexMetadata(t *testing.T) {
 	fixture := newRetirementRecoveryFixture(t)
 	retired := retireRecoveryFixtureState(t, fixture)
 	if err := os.Remove(filepath.Join(fixture.home, "state_5.sqlite")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := recoverCanonicalRetirements(context.Background(), fixture.home, fixture.store, fixture.mount, fixture.nativeRoot); err == nil || !strings.Contains(err.Error(), "Codex metadata") {
-		t.Fatalf("missing DB recovery error = %v", err)
+	result, err := recoverCanonicalRetirements(context.Background(), fixture.home, fixture.store, fixture.mount, fixture.nativeRoot)
+	if err != nil || result.Completed+result.Restored != 1 {
+		t.Fatalf("recovery without Codex metadata result=%#v err=%v", result, err)
 	}
-	if _, err := os.Stat(filepath.Join(retired, retirementRequestFilename)); err != nil {
-		t.Fatalf("request changed without DB snapshot: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(fixture.store, "locks", canonicalRetirementRecoveryLock+".lock")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("recovery lock was created before DB snapshot: %v", err)
+	if _, err := os.Stat(filepath.Join(retired, retirementRequestFilename)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("request survived recovery without Codex metadata: %v", err)
 	}
 }
 
@@ -1119,6 +1101,8 @@ func newRetirementRecoveryFixture(t *testing.T) retirementRecoveryFixture {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// The daemon's namespace, not Codex's thread row, is the route authority.
+	setManagedRouteForTest(t, store, sessionID, "/sessions/2026/07/25/"+filename)
 	manifest, err := fold.LoadManifest(store, sessionID)
 	if err != nil {
 		t.Fatal(err)

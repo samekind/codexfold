@@ -61,7 +61,7 @@ func TestInterruptedCanonicalMigrationOwnerHandoffPrecedesStateRetirement(t *tes
 	}
 }
 
-func TestInterruptedCanonicalMigrationCommitRevalidatesFreshCodexRoute(t *testing.T) {
+func TestInterruptedCanonicalMigrationCommitRevalidatesFreshManagedRoute(t *testing.T) {
 	fixture := interruptedCanonicalMigrationFixture(t)
 	if err := fixture.resolver.Close(); err != nil {
 		t.Fatal(err)
@@ -79,11 +79,7 @@ func TestInterruptedCanonicalMigrationCommitRevalidatesFreshCodexRoute(t *testin
 		state,
 		func() ([]codex.Session, error) { return staleSessions, nil },
 		func(_ string, _ string, commit func() error) error {
-			db := openRetirementRecoveryDB(t, fixture.home)
-			defer db.Close()
-			if _, err := db.Exec(`update threads set rollout_path = ? where id = ?`, changedRoute, state.SessionID); err != nil {
-				return err
-			}
+			setManagedRouteForTest(t, fixture.store, state.SessionID, "/"+filepath.ToSlash(mustRel(t, fixture.home, changedRoute)))
 			return commit()
 		},
 		nil,
@@ -160,4 +156,13 @@ func TestInterruptedCanonicalMigrationCrashPhasesReplayFromDurableRetirementRequ
 			}
 		})
 	}
+}
+
+func mustRel(t *testing.T, base, target string) string {
+	t.Helper()
+	relative, err := filepath.Rel(base, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return relative
 }

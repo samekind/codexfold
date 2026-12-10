@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/samekind/codexfold/internal/codexzstd"
@@ -28,9 +30,11 @@ type Scan struct {
 	Folded     []NativeFile
 	// References maps a manifest key to the folded files that use it.
 	References map[string][]string
-	// Unmarked indexes unfolded .zst files by inode, so the sweep can find a
+	// Unmarked indexes every unmarked file by inode (a list: the two trees
+	// may be different filesystems with colliding numbers), so a file whose
+	// marker was lost is found under any name. It replaces the narrower
 	// file whose marker was lost.
-	Unmarked  map[uint64]NativeFile
+	Unmarked  map[uint64][]NativeFile
 	Footprint Footprint
 }
 
@@ -49,7 +53,7 @@ type Footprint struct {
 // ScanNative walks sessions/ and archived_sessions/ under root. A marker that
 // cannot be read fails the scan: a sweep must never act on a partial view.
 func ScanNative(ctx context.Context, root string) (Scan, error) {
-	scan := Scan{References: make(map[string][]string), Unmarked: make(map[uint64]NativeFile)}
+	scan := Scan{References: make(map[string][]string), Unmarked: make(map[uint64][]NativeFile)}
 	for _, directory := range []string{"sessions", "archived_sessions"} {
 		err := filepath.WalkDir(filepath.Join(root, directory), func(path string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -61,7 +65,9 @@ func ScanNative(ctx context.Context, root string) (Scan, error) {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if !entry.Type().IsRegular() || strings.HasPrefix(entry.Name(), "._") {
+			// "._" files are never candidates, but a folded file renamed to
+			// such a name still carries its marker and must be seen.
+			if !entry.Type().IsRegular() {
 				return nil
 			}
 			info, err := entry.Info()
@@ -73,10 +79,9 @@ func ScanNative(ctx context.Context, root string) (Scan, error) {
 			}
 			scan.Footprint.Files++
 			scan.Footprint.PhysicalBytes += allocatedBytes(info)
-			if !IsCandidateName(entry.Name()) {
-				scan.Footprint.LogicalBytes += info.Size()
-				return nil
-			}
+			// Every file's marker is read, whatever its name: a folded file
+			// renamed away from the Codex name still needs its manifest, and
+			// one that lost its marker must still be found by inode.
 			marker, folded, err := ReadMarker(path)
 			if errors.Is(err, fs.ErrNotExist) {
 				return nil
@@ -85,6 +90,11 @@ func ScanNative(ctx context.Context, root string) (Scan, error) {
 				return err
 			}
 			file := NativeFile{Path: path, Info: info, Marker: marker, Folded: folded}
+			if !folded && !IsCandidateName(entry.Name()) {
+				scan.Unmarked[inode(info)] = append(scan.Unmarked[inode(info)], file)
+				scan.Footprint.LogicalBytes += info.Size()
+				return nil
+			}
 			if folded {
 				key, _ := ManifestKey(marker.Manifest)
 				scan.References[key] = append(scan.References[key], path)
@@ -96,7 +106,7 @@ func ScanNative(ctx context.Context, root string) (Scan, error) {
 				return nil
 			}
 			scan.Candidates = append(scan.Candidates, file)
-			scan.Unmarked[inode(info)] = file
+			scan.Unmarked[inode(info)] = append(scan.Unmarked[inode(info)], file)
 			scan.Footprint.CompressedFiles++
 			scan.Footprint.CompressedBytes += info.Size()
 			scan.Footprint.LogicalBytes += decodedSize(path, info)
@@ -110,11 +120,15 @@ func ScanNative(ctx context.Context, root string) (Scan, error) {
 }
 
 func decodedSize(path string, info os.FileInfo) int64 {
-	file, err := os.Open(path)
+	// Non-blocking and regular-only: a FIFO swapped in must not hang the scan.
+	file, err := openReadNoFollow(path)
 	if err != nil {
 		return info.Size()
 	}
 	defer file.Close()
+	if current, err := file.Stat(); err != nil || !current.Mode().IsRegular() {
+		return info.Size()
+	}
 	if size, err := codexzstd.ContentSize(file); err == nil {
 		return size
 	}
@@ -142,7 +156,10 @@ type SweepResult struct {
 // Sweep releases manifests no folded file refers to any more: Codex deleted
 // the file, or a restore made it real again. The released content leaves the
 // store with the next pack build and GC.
-func Sweep(ctx context.Context, store string, scan Scan, now time.Time) (SweepResult, error) {
+// source, when given, lets a lost-marker file that holds some of its
+// original bytes (an interrupted restore) be recognized; without it such a
+// file keeps its manifest.
+func Sweep(ctx context.Context, store string, source *Source, scan Scan, now time.Time) (SweepResult, error) {
 	var result SweepResult
 	entries, err := os.ReadDir(ManifestRoot(store))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -186,11 +203,17 @@ func Sweep(ctx context.Context, store string, scan Scan, now time.Time) (SweepRe
 			result.Pending++
 			continue
 		}
-		if repaired, err := repairMarker(store, key, scan); err != nil {
+		switch outcome, err := repairMarker(ctx, store, source, key, scan); {
+		case err != nil:
 			return result, err
-		} else if repaired {
+		case outcome == markerRepaired:
 			result.Repaired++
 			delete(state.Missing, key)
+			continue
+		case outcome == markerRepairDeferred:
+			// The converted file was seen but moved or changed before it
+			// could be marked; the next sweep finds it where it is now.
+			result.Pending++
 			continue
 		}
 		first, missing := state.Missing[key]
@@ -218,40 +241,189 @@ func Sweep(ctx context.Context, store string, scan Scan, now time.Time) (SweepRe
 	return result, writeDurableJSON(statePath, state)
 }
 
-// repairMarker restores the marker of a file that was converted but lost its
-// extended attribute: its inode is still in the tree, empty and the right size.
-func repairMarker(store string, key string, scan Scan) (bool, error) {
+type markerRepair int
+
+const (
+	// markerNotFound: no converted file for this record is in the tree.
+	markerNotFound markerRepair = iota
+	markerRepaired
+	// markerRepairDeferred: the scan saw what may be the converted file, but
+	// it moved, changed or could not be verified. Its manifest must stay.
+	markerRepairDeferred
+)
+
+// repairMarker restores the marker of a converted file that lost its
+// extended attribute, found by the inode its conversion journaled.
+func repairMarker(ctx context.Context, store string, source *Source, key string, scan Scan) (markerRepair, error) {
 	data, err := os.ReadFile(journalPath(store, key))
 	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
+		return markerNotFound, nil
 	}
 	if err != nil {
-		return false, err
+		return markerNotFound, err
 	}
 	var record journalRecord
 	if err := json.Unmarshal(data, &record); err != nil || record.Key != key {
-		return false, nil
+		return markerNotFound, nil
 	}
-	file, found := scan.Unmarked[record.Inode]
-	if !found || file.Info.Size() != record.EncodedBytes || !dataReleased(file.Info) {
-		return false, nil
+	outcome := markerNotFound
+	for _, file := range scan.Unmarked[record.Inode] {
+		if file.Info.Size() != record.EncodedBytes || !hasHoles(file.Info) {
+			continue
+		}
+		result, err := repairCandidate(ctx, store, source, record, file.Path)
+		if err != nil || result == markerRepaired {
+			return result, err
+		}
+		if result == markerRepairDeferred {
+			outcome = markerRepairDeferred
+		}
 	}
-	manifest, err := fold.LoadManifestPath(filepath.Join(ManifestRoot(store), key+".json"))
+	return outcome, nil
+}
+
+func repairCandidate(ctx context.Context, store string, source *Source, record journalRecord, path string) (markerRepair, error) {
+	handle, err := openNoFollow(path)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
+		return markerRepairDeferred, nil
+	}
 	if err != nil {
-		return false, err
+		return markerNotFound, err
+	}
+	defer handle.Close()
+	verdict, marker, err := verifyLostMarker(ctx, store, source, record, handle)
+	if err != nil {
+		return markerNotFound, err
+	}
+	switch verdict {
+	case lostMarkerOther:
+		// A different file that reuses the inode number.
+		return markerNotFound, nil
+	case lostMarkerMoved, lostMarkerUnverified:
+		return markerRepairDeferred, nil
+	}
+	if err := writeMarker(handle, marker); err != nil {
+		return markerNotFound, err
+	}
+	return markerRepaired, durableSync(handle)
+}
+
+type lostMarkerVerdict int
+
+const (
+	lostMarkerConverted lostMarkerVerdict = iota
+	// lostMarkerMoved: the handle is not (or no longer) the journaled,
+	// unmarked, partly released inode.
+	lostMarkerMoved
+	// lostMarkerOther: same inode number, but its content is not the
+	// converted file's.
+	lostMarkerOther
+	// lostMarkerUnverified: it holds data and no source was given to compare.
+	lostMarkerUnverified
+)
+
+// verifyLostMarker decides, on an open handle, whether it is the converted
+// file a journal record describes. A released range reads as zeros (even
+// where a filesystem keeps extents allocated) and an interrupted restore
+// writes original bytes from the start, so the converted file reads, byte by
+// byte, as zero or as its original encoded content.
+func verifyLostMarker(ctx context.Context, store string, source *Source, record journalRecord, handle *os.File) (lostMarkerVerdict, Marker, error) {
+	info, err := handle.Stat()
+	if err != nil {
+		return lostMarkerMoved, Marker{}, err
+	}
+	if !info.Mode().IsRegular() || inode(info) != record.Inode || info.Size() != record.EncodedBytes || !hasHoles(info) {
+		return lostMarkerMoved, Marker{}, nil
+	}
+	if _, marked, err := readMarkerFile(handle); err != nil {
+		return lostMarkerMoved, Marker{}, err
+	} else if marked {
+		return lostMarkerMoved, Marker{}, nil
+	}
+	manifest, err := fold.LoadManifestPath(filepath.Join(ManifestRoot(store), record.Key+".json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		// Nothing left to restore from; the record is stale.
+		return lostMarkerOther, Marker{}, nil
+	}
+	if err != nil {
+		return lostMarkerMoved, Marker{}, err
 	}
 	marker := Marker{
-		Version: MarkerVersion, Kind: MarkerKind, Profile: codexzstd.Profile, Manifest: manifestRelative(key),
+		Version: MarkerVersion, Kind: MarkerKind, Profile: codexzstd.Profile, Manifest: manifestRelative(record.Key),
 		EncodedBytes: record.EncodedBytes, EncodedSHA256: record.EncodedSHA256,
 		ContentBytes: manifest.Source.Bytes, ContentSHA256: manifest.Source.SHA256,
 	}
-	handle, err := os.OpenFile(file.Path, os.O_RDWR, 0)
+	zeros, err := readsAsZeros(ctx, handle)
+	if err != nil || zeros {
+		return lostMarkerConverted, marker, err
+	}
+	if source == nil {
+		return lostMarkerUnverified, marker, nil
+	}
+	stream, err := source.Stream(ctx, marker)
 	if err != nil {
-		return false, err
+		return lostMarkerUnverified, marker, err
 	}
-	defer handle.Close()
-	if err := writeMarker(handle, marker); err != nil {
-		return false, err
+	defer stream.Close()
+	consistent, err := zeroOrOriginal(ctx, handle, stream, record.EncodedBytes)
+	if err != nil {
+		return lostMarkerUnverified, marker, err
 	}
-	return true, durableSync(handle)
+	if !consistent {
+		return lostMarkerOther, marker, nil
+	}
+	return lostMarkerConverted, marker, nil
+}
+
+// readsAsZeros reports whether every byte of the file reads as zero.
+func readsAsZeros(ctx context.Context, file *os.File) (bool, error) {
+	buffer := make([]byte, 1<<20)
+	var offset int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		n, err := file.ReadAt(buffer, offset)
+		for _, b := range buffer[:n] {
+			if b != 0 {
+				return false, nil
+			}
+		}
+		offset += int64(n)
+		if errors.Is(err, io.EOF) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+}
+
+// zeroOrOriginal reports whether each byte of file is zero or equal to the
+// original byte at the same offset.
+func zeroOrOriginal(ctx context.Context, file *os.File, original io.Reader, size int64) (bool, error) {
+	have, want := make([]byte, 1<<20), make([]byte, 1<<20)
+	var offset int64
+	for offset < size {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		chunk := int64(len(want))
+		if size-offset < chunk {
+			chunk = size - offset
+		}
+		if _, err := io.ReadFull(original, want[:chunk]); err != nil {
+			return false, err
+		}
+		if _, err := file.ReadAt(have[:chunk], offset); err != nil && !errors.Is(err, io.EOF) {
+			return false, err
+		}
+		for i := int64(0); i < chunk; i++ {
+			if have[i] != 0 && have[i] != want[i] {
+				return false, nil
+			}
+		}
+		offset += chunk
+	}
+	return true, nil
 }

@@ -16,12 +16,25 @@ import (
 )
 
 func TestWindowsWriterProbeMissingRoutesDoNotBlockOtherSessions(t *testing.T) {
-	home, store, _ := fsFixture(t, true)
-	missing := addEnrollmentFixtureSession(t, home, "missing", 1)
-	if err := os.Remove(missing); err != nil {
+	// The native tree is the Codex home itself here, so the routes reach the
+	// native files without the directory links the shared fixture creates,
+	// which Windows only allows with a privilege.
+	home, store, original := fsFixture(t, true)
+	nativeRoot := home
+	healthy := filepath.Join(nativeRoot, "archived_sessions", "rollout-session.jsonl")
+	if err := os.MkdirAll(filepath.Dir(healthy), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	live := addEnrollmentFixtureSession(t, home, "live", 2)
+	if err := os.Rename(original, healthy); err != nil {
+		t.Fatal(err)
+	}
+	live := addNativeEnrollmentCandidate(t, nativeRoot, "live", nil)
+	vanished := addNativeEnrollmentCandidate(t, nativeRoot, "vanished", nil)
+	keys := markCandidatesStable(t, home, nativeRoot, store)
+	// A rollout that disappears after it was observed must not block others.
+	if err := os.Remove(vanished); err != nil {
+		t.Fatal(err)
+	}
 	writer, err := os.OpenFile(live, os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -31,40 +44,24 @@ func TestWindowsWriterProbeMissingRoutesDoNotBlockOtherSessions(t *testing.T) {
 	oldMount := mountHealthProbe
 	mountHealthProbe = func(string) error { return nil }
 	t.Cleanup(func() { mountHealthProbe = oldMount })
-	flags := enrollmentFlags{codexHome: home, storeDir: store, mountPoint: filepath.Join(home, "mount"), canonicalNamespace: true, stableFor: time.Nanosecond, batchSize: 1}
-	first, _, err := buildEnrollmentPlan(context.Background(), flags)
+	plan, _, err := buildEnrollmentPlan(context.Background(), nativeEnrollmentFlags(home, store, nativeRoot, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := enroll.SaveObservations(enrollmentObservationPath(store), first.Observations); err != nil {
-		t.Fatal(err)
+	if len(plan.Selected) != 1 || plan.Selected[0].SessionID != keys[healthy] {
+		t.Fatalf("healthy session was blocked: %#v", plan)
 	}
-	second, _, err := buildEnrollmentPlan(context.Background(), flags)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(second.Selected) != 1 || second.Selected[0].SessionID != "session" {
-		t.Fatalf("healthy session was blocked: %#v", second)
-	}
-	for _, id := range []string{"missing", "live"} {
-		found := false
-		for _, d := range second.Decisions {
-			if d.SessionID != id {
-				continue
-			}
-			want := enroll.ReasonInvalidPath
-			if id == "live" {
-				want = enroll.ReasonWriterActive
-			}
-			for _, r := range d.Reasons {
-				if r == want {
-					found = true
-				}
-			}
+	blocked := false
+	for _, decision := range plan.Decisions {
+		if decision.SessionID != keys[live] {
+			continue
 		}
-		if !found {
-			t.Fatalf("missing blocking reason for %s: %#v", id, second)
+		for _, reason := range decision.Reasons {
+			blocked = blocked || reason == enroll.ReasonWriterActive
 		}
+	}
+	if !blocked {
+		t.Fatalf("live writer was not blocked: %#v", plan)
 	}
 	if _, err := detectEnrollmentWriters(context.Background(), []codex.Session{{ID: "missing-parent", RolloutPath: filepath.Join(home, "absent", "file.jsonl")}}); err != nil {
 		t.Fatal(err)
