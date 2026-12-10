@@ -44,6 +44,15 @@ pre-1.0, so a minor version may contain compatibility changes.
 - Codex `.zst` files that do not fold are remembered across restarts until
   they change (or for 7 days), instead of being decoded again after every
   daemon start.
+- The service holds about half the memory. Every managed session kept its
+  whole decoded manifest to serve reads, including each part's kind, JSON
+  path and hex digest string: 340 MB of the daemon's 383 MB heap for 2.5
+  million parts. A session now keeps 48 bytes a part (digest and stored
+  size; raw sizes come from the end offsets it already kept). On one
+  machine the daemon's physical footprint went from 615 MB to 342 MB and its
+  startup peak from 1.4 GB to under 1 GB.
+- `kill -USR1 <daemon pid>` writes heap and goroutine profiles of the
+  running service to `<store>/service/logs` for `go tool pprof`.
 
 ## [0.4.0-beta.3] - 2026-12-09
 

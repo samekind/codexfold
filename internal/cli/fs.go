@@ -1431,6 +1431,7 @@ func newFSServeCommand() *cobra.Command {
 				activityCounter = &mountfs.IOActivityCounter{}
 			}
 			runtimeMemoryMaintenanceDone := startRuntimeMemoryMaintenance(ctx, filesystem)
+			startDiagnosticProfiles(ctx, filepath.Join(store, "service", "logs"), command.ErrOrStderr())
 			namespaceMaintenanceDone := startNamespaceRetirement(ctx, filesystem, store, func() bool {
 				return namespaceFoldingEnabled(flags, enrollmentInterval, runtime.GOOS == "windows")
 			}, command.ErrOrStderr())
