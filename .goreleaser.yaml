@@ -44,9 +44,8 @@ checksum:
 snapshot:
   version_template: "{{ incpatch .Version }}-next"
 
-changelog:
-  disable: true
-
+# The release workflow passes --release-notes; goreleaser reads that file in
+# its changelog step, so the step must stay enabled or releases go out empty.
 release:
   prerelease: auto
 
