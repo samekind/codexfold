@@ -21,9 +21,8 @@ func TestStateInspectionCacheTracksPublishedStateAndCheckpointChanges(t *testing
 	// The session was published a moment ago, so under the real settle window
 	// nothing would be cached yet. This test is about what a cached entry
 	// notices, so let the entry exist immediately.
-	oldWindow := storage.MetadataSettleWindow
-	storage.MetadataSettleWindow = 0
-	t.Cleanup(func() { storage.MetadataSettleWindow = oldWindow })
+	oldWindow := storage.SetMetadataSettleWindow(0)
+	t.Cleanup(func() { storage.SetMetadataSettleWindow(oldWindow) })
 	cache := &StateInspectionCache{}
 	original, err := cache.Inspect(path)
 	if err != nil {
@@ -73,9 +72,8 @@ func TestStateInspectionCacheDoesNotKeepAStampInsideItsClockTick(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(root, "fs", "sessions", manifest.Session.ID, "state.json")
-	oldWindow := storage.MetadataSettleWindow
-	storage.MetadataSettleWindow = time.Hour
-	t.Cleanup(func() { storage.MetadataSettleWindow = oldWindow })
+	oldWindow := storage.SetMetadataSettleWindow(time.Hour)
+	t.Cleanup(func() { storage.SetMetadataSettleWindow(oldWindow) })
 	cache := &StateInspectionCache{}
 	if _, err := cache.Inspect(path); err != nil {
 		t.Fatal(err)

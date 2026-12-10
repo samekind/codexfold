@@ -290,9 +290,8 @@ func TestMetadataSettledMeasuresChangeTimeAgainstTheRead(t *testing.T) {
 
 func setMetadataSettleWindow(t *testing.T, window time.Duration) {
 	t.Helper()
-	old := MetadataSettleWindow
-	MetadataSettleWindow = window
-	t.Cleanup(func() { MetadataSettleWindow = old })
+	old := SetMetadataSettleWindow(window)
+	t.Cleanup(func() { SetMetadataSettleWindow(old) })
 }
 
 // waitForLaterChangeTick returns once a file created in directory receives a
