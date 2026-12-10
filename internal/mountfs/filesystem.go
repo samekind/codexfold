@@ -178,6 +178,10 @@ type Filesystem struct {
 	nativeRoot        string
 	nativeJournalRoot string
 	nativeAppends     map[string]*nativeAppendState
+	// failedReplacements remembers native replacements whose fold failed, so
+	// the retirement loop does not fold the same unchanged file again every
+	// few seconds. Guarded by mu.
+	failedReplacements map[string]failedNativeReplacement
 	// nativeNamespaceRefreshMount is the live FSKit mount used only to make
 	// externally-created native paths visible after macOS cached a negative
 	// lookup. The in-flight map prevents that refresh probe from ever creating

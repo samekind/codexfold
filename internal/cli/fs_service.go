@@ -1633,7 +1633,14 @@ func clearRetirementControl(directory string) error {
 }
 
 func removeIfExists(path string) error {
-	if err := os.Remove(filepath.Clean(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	path = filepath.Clean(path)
+	// Callers mostly clear files that are already gone. On a missing path
+	// os.Remove makes two failing calls (unlink, then rmdir); one Lstat
+	// answers that case.
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil

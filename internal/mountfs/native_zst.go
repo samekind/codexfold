@@ -112,6 +112,18 @@ func (f *Filesystem) ConvertNativeZst(store string, prepared nativezst.Prepared)
 // FinishNativeZst completes a conversion that stopped after its marker. The
 // served bytes are proven before the lock is taken.
 func (f *Filesystem) FinishNativeZst(ctx context.Context, source *nativezst.Source, file nativezst.NativeFile) error {
+	// Proving reads and hashes every byte, and a file held open fails the
+	// check under the lock below anyway: leave it alone until it is closed.
+	name, err := f.nativeZstName(file.Path)
+	if err != nil {
+		return err
+	}
+	f.mu.RLock()
+	busy := f.nativePathBusyLocked(name)
+	f.mu.RUnlock()
+	if busy {
+		return ErrNativeZstBusy
+	}
 	if err := nativezst.Prove(ctx, source, file.Marker); err != nil {
 		return err
 	}

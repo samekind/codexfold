@@ -1,6 +1,7 @@
 package fskitstatus
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -74,6 +75,10 @@ type continuityStatusWriter struct {
 	continuity Snapshot
 	hasRecord  bool
 	write      func(string, Snapshot) error
+	// refresh writes a snapshot that differs from the last durable one only
+	// in its heartbeat fields; see heartbeatContent.
+	refresh     func(string, Snapshot) error
+	lastDurable []byte
 }
 
 func newContinuityStatusWriter(path string) (*continuityStatusWriter, error) {
@@ -122,8 +127,22 @@ func (w *continuityStatusWriter) Write(_ string, snapshot Snapshot) error {
 	if write == nil {
 		write = Write
 	}
+	content, contentErr := heartbeatContent(snapshot)
+	if !writeContinuity && contentErr == nil && w.lastDurable != nil && bytes.Equal(content, w.lastDurable) {
+		// Only the heartbeat moved. Readers still see a complete file, but a
+		// crash may lose the newest heartbeat, which the next one replaces.
+		refresh := w.refresh
+		if refresh == nil {
+			refresh = writeRefresh
+		}
+		return refresh(w.path, snapshot)
+	}
 	if err := write(w.path, snapshot); err != nil {
+		w.lastDurable = nil
 		return err
+	}
+	if contentErr == nil {
+		w.lastDurable = content
 	}
 	if !writeContinuity {
 		return nil
@@ -268,7 +287,29 @@ func (p *Publisher) Close(ctx context.Context) error {
 	}
 }
 
+// heartbeatContent encodes a snapshot without the fields that change on every
+// heartbeat, so two snapshots that report the same thing compare equal.
+func heartbeatContent(snapshot Snapshot) ([]byte, error) {
+	snapshot.UpdatedAt = ""
+	snapshot.ObservationSequence = 0
+	snapshot.ElapsedMilliseconds = 0
+	return json.Marshal(snapshot)
+}
+
+// Write publishes a status snapshot durably: the file and its directory are
+// synced before Write returns.
 func Write(path string, snapshot Snapshot) error {
+	return write(path, snapshot, true)
+}
+
+// writeRefresh publishes a heartbeat without syncing: the rename still makes
+// the complete file visible at once, but the newest heartbeat may be lost in a
+// crash.
+func writeRefresh(path string, snapshot Snapshot) error {
+	return write(path, snapshot, false)
+}
+
+func write(path string, snapshot Snapshot, durable bool) error {
 	if !filepath.IsAbs(path) {
 		return errors.New("absolute FSKit status path is required")
 	}
@@ -307,9 +348,11 @@ func Write(path string, snapshot Snapshot) error {
 		_ = temporary.Close()
 		return fmt.Errorf("write temporary FSKit status: %w", err)
 	}
-	if err := temporary.Sync(); err != nil {
-		_ = temporary.Close()
-		return fmt.Errorf("sync temporary FSKit status: %w", err)
+	if durable {
+		if err := temporary.Sync(); err != nil {
+			_ = temporary.Close()
+			return fmt.Errorf("sync temporary FSKit status: %w", err)
+		}
 	}
 	temporaryInfo, err := temporary.Stat()
 	if err != nil {
@@ -333,8 +376,10 @@ func Write(path string, snapshot Snapshot) error {
 	if !published.Mode().IsRegular() || !os.SameFile(temporaryInfo, published) || published.Size() != int64(len(payload)) {
 		return errors.New("published FSKit status identity is invalid")
 	}
-	if err := syncRootDirectory(directory); err != nil {
-		return fmt.Errorf("sync FSKit status directory: %w", err)
+	if durable {
+		if err := syncRootDirectory(directory); err != nil {
+			return fmt.Errorf("sync FSKit status directory: %w", err)
+		}
 	}
 	if err := verifyDirectoryPath(directoryPath, directory); err != nil {
 		return err

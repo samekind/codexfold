@@ -22,10 +22,14 @@ const managedRecoveryDeadline = 10 * time.Second
 const managedObservationStallDeadline = 20 * time.Second
 
 type managedReloadObservation struct {
-	Sequence         uint64
-	Fatal            error
-	CleanupError     error // Deleted objects remain hidden; unrelated reloads can proceed.
-	NeedsReload      bool
+	Sequence     uint64
+	Fatal        error
+	CleanupError error // Deleted objects remain hidden; unrelated reloads can proceed.
+	NeedsReload  bool
+	// Pending reports work the pass started but could not finish, such as a
+	// retirement waiting for its session to close; the next periodic pass
+	// must run even when the store is unchanged.
+	Pending          bool
 	StateIssues      []vfs.SessionStateIssue
 	MissingState     []string
 	MissingRoute     []string

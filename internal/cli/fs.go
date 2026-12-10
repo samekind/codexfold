@@ -839,6 +839,8 @@ func newFSServeCommand() *cobra.Command {
 			knownPacks := make(map[string]string)
 			pendingRecovery := make(map[string]bool)
 			recoveryRequested := make(chan struct{}, 1)
+			reloadGate := newManagedReloadGate(managedReloadSafetyInterval)
+			completedDeletions := map[string]vfs.SessionDeletion{}
 			lastStateIssueSignature := ""
 			lastReloadError := ""
 			lastDeletionCleanupError := ""
@@ -915,6 +917,7 @@ func newFSServeCommand() *cobra.Command {
 						knownPacks[state.SessionID] = resolver.Generation()
 						// An exact read-only open still needs background recovery.
 						pendingRecovery[state.SessionID] = true
+						reloadGate.invalidate()
 						select {
 						case recoveryRequested <- struct{}{}:
 						default:
@@ -1012,22 +1015,24 @@ func newFSServeCommand() *cobra.Command {
 					mergeManagedSessionRegistryGenerations(expectedManaged, registry)
 					registryMissing = false
 				}
-				deleted, err, cleanupErr := reconcileManagedSessionDeletionSet(store, filesystem, canonicalNamespace, deletions, known, knownRoutes, knownPacks)
+				deleted, err, cleanupErr, deletionReplay := reconcileManagedSessionDeletionSetRemembering(store, filesystem, canonicalNamespace, deletions, known, knownRoutes, knownPacks, completedDeletions)
 				if err != nil {
 					observation.Fatal = err
 					return observation
 				}
 				observation.CleanupError = cleanupErr
+				// A deletion waiting for a reader is retried on the next pass.
+				observation.Pending = deletionReplay.Unfinished != 0
 				reportManagedDeletionCleanup(command.ErrOrStderr(), cleanupErr, &lastDeletionCleanupError)
 				for sessionID := range deleted {
 					delete(expectedManaged, sessionID)
 					registryRemovals[sessionID] = struct{}{}
 				}
 				states, issues := initialStates, initialIssues
-				if len(deleted) != 0 {
+				if deletionReplay.Replayed != 0 {
 					// Deletion replay can retire state after the first observation.
-					// Without a deletion, this second full namespace walk is
-					// redundant; the final fence still re-discovers fresh state.
+					// Without a replayed deletion, this second full namespace walk
+					// is redundant; the final fence still re-discovers fresh state.
 					states, issues, err = inspectionCache.Discover(store)
 					if err != nil {
 						observation.Fatal = err
@@ -1271,6 +1276,7 @@ func newFSServeCommand() *cobra.Command {
 							return observation
 						}
 						if handled {
+							observation.Pending = true
 							continue
 						}
 						if !exists {
@@ -1347,12 +1353,15 @@ func newFSServeCommand() *cobra.Command {
 				observation.MissingState = missingManagedSessionIDs(expectedManaged, seen)
 				observation.MissingRoute = missingRoutes
 				observation.ManagedSessions = retainedManagedSessionCount(expectedManaged, seen)
+				observation.Pending = observation.Pending || len(pendingRecovery) != 0
 				reportMissingKnownSessions(command.ErrOrStderr(), expectedManaged, seen, &lastMissingKnownSignature)
 				return observation
 			}
 			load := func() error {
 				loadMu.Lock()
 				defer loadMu.Unlock()
+				startedAt := time.Now()
+				fingerprint, fingerprintErr := managedReloadFingerprintOf(store, filesystem.NamespaceVersion())
 				var observation managedReloadObservation
 				for attempt := 0; attempt < 3; attempt++ {
 					observation = reloadLocked()
@@ -1363,8 +1372,18 @@ func newFSServeCommand() *cobra.Command {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
+				reloadGate.finish(fingerprint, startedAt, canonicalNamespace && fingerprintErr == nil &&
+					observation.Err() == nil && observation.CleanupError == nil && !observation.NeedsReload && !observation.Pending)
 				managedStatus.Observe(observation)
 				return observation.Err()
+			}
+			// The periodic reload only runs a full pass when something it reads
+			// changed; see managedReloadGate.
+			periodicLoad := func() error {
+				if fingerprint, err := managedReloadFingerprintOf(store, filesystem.NamespaceVersion()); err == nil && reloadGate.skip(fingerprint) {
+					return nil
+				}
+				return load()
 			}
 			initialManagedReloadErr := load()
 			reportManagedReloadSafe(initialManagedReloadErr)
@@ -1433,7 +1452,7 @@ func newFSServeCommand() *cobra.Command {
 			watcherDone := make(chan struct{})
 			go func() {
 				defer close(watcherDone)
-				runManagedReloadLoopAfterInitial(ctx, time.Second, 10*time.Second, initialManagedReloadErr, recoveryRequested, load, func(err error) {
+				runManagedReloadLoopAfterInitial(ctx, time.Second, 10*time.Second, initialManagedReloadErr, recoveryRequested, periodicLoad, func(err error) {
 					reportManagedReloadSafe(err)
 				})
 			}()
@@ -1627,7 +1646,34 @@ func reconcileManagedSessionDeletionSet(
 	knownRoutes map[string]string,
 	knownPacks map[string]string,
 ) (map[string]struct{}, error, error) {
-	deleted := deletedSessionIDs(deletions)
+	deleted, detachErr, cleanupErr, _ := reconcileManagedSessionDeletionSetRemembering(store, filesystem, canonicalNamespace, deletions, known, knownRoutes, knownPacks, nil)
+	return deleted, detachErr, cleanupErr
+}
+
+// reconcileManagedSessionDeletionSetRemembering replays every deletion, except
+// that a deletion this process already saw purged is not replayed again while
+// its tombstone is unchanged: replaying a complete purge only re-proves it,
+// and each proof locks, reads and hashes the deletion's files. completed maps
+// session IDs to the tombstones seen purged and is updated in place; nil
+// replays every deletion. replay counts the deletions that were replayed,
+// which are the only ones that can have moved session state, and those that
+// are not purged yet, which a later pass must replay again.
+func reconcileManagedSessionDeletionSetRemembering(
+	store string,
+	filesystem *mountfs.Filesystem,
+	canonicalNamespace bool,
+	deletions []vfs.SessionDeletion,
+	known map[string]uint64,
+	knownRoutes map[string]string,
+	knownPacks map[string]string,
+	completed map[string]vfs.SessionDeletion,
+) (deleted map[string]struct{}, detachErr error, cleanupErr error, replay managedDeletionReplay) {
+	deleted = deletedSessionIDs(deletions)
+	for sessionID := range completed {
+		if _, exists := deleted[sessionID]; !exists {
+			delete(completed, sessionID)
+		}
+	}
 	var detachErrors, cleanupErrors []error
 	for _, deletion := range deletions {
 		if err := filesystem.RemoveSession(deletion.SessionID); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -1642,7 +1688,15 @@ func reconcileManagedSessionDeletionSet(
 				continue
 			}
 		}
+		if previous, seen := completed[deletion.SessionID]; seen && previous == deletion {
+			continue
+		}
+		delete(completed, deletion.SessionID)
+		replay.Replayed++
 		purged, err := vfs.AdvanceSessionDeletion(store, deletion)
+		if !purged || err != nil {
+			replay.Unfinished++
+		}
 		if err != nil && !errors.Is(err, vfs.ErrSessionDeletionBusy) {
 			cleanupErrors = append(cleanupErrors, fmt.Errorf("replay managed session deletion %s: %w", deletion.SessionID, err))
 		}
@@ -1651,10 +1705,17 @@ func reconcileManagedSessionDeletionSet(
 			// an entry for an object that no longer exists.
 			if err := filesystem.ForgetManagedName(deletion.SessionID); err != nil {
 				cleanupErrors = append(cleanupErrors, fmt.Errorf("forget purged managed session %s: %w", deletion.SessionID, err))
+			} else if completed != nil {
+				completed[deletion.SessionID] = deletion
 			}
 		}
 	}
-	return deleted, errors.Join(detachErrors...), errors.Join(cleanupErrors...)
+	return deleted, errors.Join(detachErrors...), errors.Join(cleanupErrors...), replay
+}
+
+type managedDeletionReplay struct {
+	Replayed   int
+	Unfinished int
 }
 
 func reportManagedDeletionCleanup(writer io.Writer, err error, previous *string) {
@@ -3474,8 +3535,11 @@ func startStorageStatusReporter(
 		if interval <= 0 {
 			interval = time.Minute
 		}
+		// The reporter only reads, so it may reuse what earlier scans read from
+		// unchanged manifests; decoding all of them took seconds each time.
+		manifests := &storage.ManifestCache{}
 		publishCurrent := func() {
-			inventory, err := scan(ctx, storage.Options{StoreDir: store, AllowMetadataIssues: true})
+			inventory, err := scan(ctx, storage.Options{StoreDir: store, AllowMetadataIssues: true, ManifestCache: manifests})
 			if errors.Is(err, context.Canceled) {
 				return
 			}

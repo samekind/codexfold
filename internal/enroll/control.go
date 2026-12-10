@@ -286,7 +286,10 @@ func SaveProgress(path string, progress Progress) error {
 	if !progress.NextCheckAt.IsZero() {
 		file.NextCheckAt = progress.NextCheckAt.UTC().Format(time.RFC3339Nano)
 	}
-	return writeAtomicJSON(path, ".status-*.tmp", file)
+	// Progress is a liveness heartbeat rewritten every few seconds: the rename
+	// keeps every read complete, and a copy lost in a crash is replaced by the
+	// next one, so it is not synced.
+	return writeAtomicJSONWith(path, ".status-*.tmp", file, false)
 }
 
 func durationString(value time.Duration) string {
@@ -297,6 +300,10 @@ func durationString(value time.Duration) string {
 }
 
 func writeAtomicJSON(path string, temporaryPattern string, value any) error {
+	return writeAtomicJSONWith(path, temporaryPattern, value, true)
+}
+
+func writeAtomicJSONWith(path string, temporaryPattern string, value any, durable bool) error {
 	if !filepath.IsAbs(path) {
 		return errors.New("enrollment control path must be absolute")
 	}
@@ -314,7 +321,12 @@ func writeAtomicJSON(path string, temporaryPattern string, value any) error {
 		return err
 	}
 	temporaryPath := temporary.Name()
-	defer func() { _ = os.Remove(temporaryPath) }()
+	published := false
+	defer func() {
+		if !published {
+			_ = os.Remove(temporaryPath)
+		}
+	}()
 	if err := temporary.Chmod(0o600); err != nil {
 		_ = temporary.Close()
 		return err
@@ -323,15 +335,21 @@ func writeAtomicJSON(path string, temporaryPattern string, value any) error {
 		_ = temporary.Close()
 		return err
 	}
-	if err := temporary.Sync(); err != nil {
-		_ = temporary.Close()
-		return err
+	if durable {
+		if err := temporary.Sync(); err != nil {
+			_ = temporary.Close()
+			return err
+		}
 	}
 	if err := temporary.Close(); err != nil {
 		return err
 	}
 	if err := replaceControlFile(temporaryPath, path); err != nil {
 		return err
+	}
+	published = true
+	if !durable {
+		return nil
 	}
 	return syncObservationDirectory(directory)
 }

@@ -216,7 +216,14 @@ func discoverSessionStatesDetailed(root string, load func(string) (SessionState,
 	if !sessionsRootInfo.IsDir() || sessionsRootInfo.Mode()&os.ModeSymlink != 0 {
 		return nil, nil, errors.New("managed session state root is not a real directory")
 	}
-	sessionsDirectory, err := storeRoot.Open(filepath.Join("fs", "sessions"))
+	// Every lookup below is relative to the sessions directory itself, so it
+	// costs one call instead of reopening fs and fs/sessions each time.
+	sessionsRoot, err := storeRoot.OpenRoot(filepath.Join("fs", "sessions"))
+	if err != nil {
+		return nil, nil, fmt.Errorf("open managed session state root: %w", err)
+	}
+	defer sessionsRoot.Close()
+	sessionsDirectory, err := sessionsRoot.Open(".")
 	if err != nil {
 		return nil, nil, fmt.Errorf("open managed session state root: %w", err)
 	}
@@ -228,8 +235,13 @@ func discoverSessionStatesDetailed(root string, load func(string) (SessionState,
 	states := make([]SessionState, 0, len(entries))
 	issues := make([]SessionStateIssue, 0)
 	for _, entry := range entries {
-		entryRelative := filepath.Join("fs", "sessions", entry.Name())
-		entryInfo, entryErr := storeRoot.Lstat(entryRelative)
+		if entry.Type().IsRegular() && strings.HasPrefix(entry.Name(), initialSessionStagingPrefix) {
+			// An initial publication's lock file stays after the publication;
+			// it is never session state.
+			continue
+		}
+		entryRelative := entry.Name()
+		entryInfo, entryErr := sessionsRoot.Lstat(entryRelative)
 		if entryErr != nil {
 			if errors.Is(entryErr, os.ErrNotExist) && strings.HasPrefix(entry.Name(), initialSessionStagingPrefix) {
 				continue
@@ -268,7 +280,7 @@ func discoverSessionStatesDetailed(root string, load func(string) (SessionState,
 			continue
 		}
 		statePath := filepath.Join(entryPath, "state.json")
-		stateInfo, stateInfoErr := storeRoot.Lstat(filepath.Join(entryRelative, "state.json"))
+		stateInfo, stateInfoErr := sessionsRoot.Lstat(filepath.Join(entryRelative, "state.json"))
 		if errors.Is(stateInfoErr, os.ErrNotExist) {
 			issues = append(issues, SessionStateIssue{
 				SessionID: entry.Name(), Path: statePath, Kind: SessionStateIssueMissingState,

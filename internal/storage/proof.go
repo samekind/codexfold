@@ -66,7 +66,7 @@ func (s *scanner) validateManagedReferences() error {
 			StoreDir: s.store, SessionID: sessionID, ManifestPath: manifestPath, ManifestSHA256: state.ManifestSHA256,
 			BaseBytes: state.BaseBytes, BaseSHA256: state.BaseSHA256,
 		}
-		if err := ValidateManagedSessionReference(reference); err != nil {
+		if err := s.manifestCache.validate(reference); err != nil {
 			return fmt.Errorf("load current manifest for managed session %s: %w", sessionID, err)
 		}
 		for label, path := range map[string]string{"delta": state.DeltaPath, "backing": state.BackingPath} {
@@ -89,16 +89,27 @@ func (s *scanner) validateManagedReferences() error {
 // not merely the decoded session and source fields. Destructive callers must
 // reject legacy state that cannot name one exact manifest version.
 func ValidateManagedSessionReference(reference ManagedSessionReference) error {
+	if err := checkManagedSessionReference(reference); err != nil {
+		return err
+	}
+	manifest, digest, err := loadManagedManifestIdentity(reference.StoreDir, reference.ManifestPath)
+	if err != nil {
+		return err
+	}
+	return matchManagedSessionManifest(reference, manifest, digest)
+}
+
+func checkManagedSessionReference(reference ManagedSessionReference) error {
 	if reference.SessionID == "" || !validSHA256(reference.ManifestSHA256) || reference.BaseBytes < 0 || !validSHA256(reference.BaseSHA256) {
 		return errors.New("managed session reference is incomplete")
 	}
 	if reference.StoreDir == "" {
 		return errors.New("managed session reference has no store root")
 	}
-	manifest, digest, err := loadManagedManifestIdentity(reference.StoreDir, reference.ManifestPath)
-	if err != nil {
-		return err
-	}
+	return nil
+}
+
+func matchManagedSessionManifest(reference ManagedSessionReference, manifest manifestRecord, digest string) error {
 	if digest != reference.ManifestSHA256 {
 		return errors.New("manifest bytes do not match managed session state")
 	}

@@ -6,6 +6,30 @@ pre-1.0, so a minor version may contain compatibility changes.
 
 ## [Unreleased]
 
+### Changed
+
+- The service no longer redoes its whole store every few seconds when
+  nothing changed. On a machine with 2,766 managed sessions and 1,521
+  deleted ones, the daemon spent 21–28 s of CPU per minute while Codex was
+  idle or lightly used, about 2 million file calls every 30 s; it now spends
+  about 2.4 s and 30,000 calls. Specifically:
+  - The managed reload skips its full pass while a cheap fingerprint of the
+    store (directory times and the namespace version) is unchanged and the
+    last pass left nothing pending; it still runs at least every 5 minutes,
+    and at once on any change or wake.
+  - A deletion whose purge already completed is not proven again on every
+    pass while its tombstone is unchanged, and its extra rediscovery is
+    skipped.
+  - Session discovery looks entries up relative to the sessions directory
+    and skips initial-publication lock files without a lookup.
+  - Status heartbeats whose content did not change, and enrollment progress,
+    are no longer fsynced each second; any real change is still durable.
+  - The storage status and maintenance reports reuse what they read from
+    unchanged manifests: a storage scan went from 7–11 s to about 1.4 s.
+  - A folded Codex `.zst` held open is no longer re-proven (read and hashed
+    in full) every 30 s, and a native replacement whose fold failed is
+    retried after 10 minutes or when it changes, not every 10 s.
+
 ## [0.4.0-beta.3] - 2026-12-09
 
 ### Added

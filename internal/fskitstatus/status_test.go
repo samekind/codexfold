@@ -493,3 +493,75 @@ func TestReadRetriesWhenThePublisherReplacesTheFile(t *testing.T) {
 		t.Fatal("no read completed")
 	}
 }
+
+func TestContinuityWriterSyncsOnlyWhenTheContentChanges(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "status", "managed.json")
+	writer, err := newContinuityStatusWriter(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var durable, refreshed []string
+	writer.write = func(target string, snapshot Snapshot) error {
+		durable = append(durable, filepath.Base(target)+":"+snapshot.State)
+		return Write(target, snapshot)
+	}
+	writer.refresh = func(target string, snapshot Snapshot) error {
+		refreshed = append(refreshed, filepath.Base(target)+":"+snapshot.State)
+		return writeRefresh(target, snapshot)
+	}
+	heartbeat := func(state string, sequence uint64) Snapshot {
+		snapshot := Snapshot{
+			Component: "managed", State: state, BackendID: "backend", PublisherInstanceID: "publisher",
+			MountPoint: "/mount", ResourcePath: "/resource", ObservationSequence: sequence,
+			ElapsedMilliseconds: int64(sequence) * 1000,
+			UpdatedAt:           time.Unix(int64(sequence), 0).UTC().Format(time.RFC3339Nano),
+		}
+		if state != "healthy" {
+			snapshot.IncidentID = "incident-1"
+			snapshot.RecoveryStartedAt = time.Unix(4, 0).UTC().Format(time.RFC3339Nano)
+			snapshot.Reason = "reload"
+		}
+		return snapshot
+	}
+
+	for sequence := uint64(1); sequence <= 3; sequence++ {
+		if err := writer.Write(path, heartbeat("healthy", sequence)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The first healthy heartbeat establishes the continuity epoch durably;
+	// the next two only move the heartbeat fields.
+	if strings.Join(durable, ",") != "managed.json:healthy,managed.json:healthy" || len(refreshed) != 2 {
+		t.Fatalf("durable=%v refreshed=%v", durable, refreshed)
+	}
+	if snapshot, err := Read(path); err != nil || snapshot.ObservationSequence != 3 {
+		t.Fatalf("refreshed heartbeat not visible: %#v %v", snapshot, err)
+	}
+
+	durable, refreshed = nil, nil
+	if err := writer.Write(path, heartbeat("recovering", 4)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Write(path, heartbeat("recovering", 5)); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(durable, ",") != "managed.json:recovering" || strings.Join(refreshed, ",") != "managed.json:recovering" {
+		t.Fatalf("a state change must be durable and its heartbeat not: durable=%v refreshed=%v", durable, refreshed)
+	}
+
+	durable, refreshed = nil, nil
+	writer.write = func(string, Snapshot) error { return errors.New("disk full") }
+	if err := writer.Write(path, heartbeat("healthy", 6)); err == nil {
+		t.Fatal("expected the durable write to fail")
+	}
+	writer.write = func(target string, snapshot Snapshot) error {
+		durable = append(durable, filepath.Base(target)+":"+snapshot.State)
+		return Write(target, snapshot)
+	}
+	if err := writer.Write(path, heartbeat("healthy", 7)); err != nil {
+		t.Fatal(err)
+	}
+	if len(refreshed) != 0 || len(durable) == 0 {
+		t.Fatalf("a heartbeat after a failed durable write must be durable: durable=%v refreshed=%v", durable, refreshed)
+	}
+}
