@@ -228,6 +228,11 @@ func refreshSessionStateCheckpointWithActiveIdentityLocked(path string, state Se
 		previousCheckpointSHA256 = chain.catalog.CheckpointSHA256
 		removeSupersededCheckpoint = false
 	}
+	if activeIdentity == nil {
+		if recorded, unchanged := activeFileUnchangedSinceCheckpoint(directory, state, chain); unchanged {
+			activeIdentity = &recorded
+		}
+	}
 	checkpoint, err := buildRefreshedStateCheckpoint(state, stateSHA256, previousCheckpointSHA256, chain.catalog.Sequence+1, directory, chain.checkpoint, activeIdentity)
 	if err != nil {
 		return err
@@ -358,6 +363,45 @@ func buildRefreshedStateCheckpoint(state SessionState, stateSHA256 string, previ
 		return sessionStateCheckpoint{}, err
 	}
 	return checkpoint, nil
+}
+
+// activeFileUnchangedSinceCheckpoint reports whether the session's active
+// file (its delta, or its backing) cannot have changed since the current
+// checkpoint recorded it: the same size, and an inode change time before
+// the checkpoint file was written. Every write to an active file goes
+// through the session's single writer, which refreshes the checkpoint under
+// the same lock after it computes the identity, so a file last changed
+// before its checkpoint is the file that checkpoint hashed. Opening a
+// session then needs no full read: on one machine every daemon start had
+// re-hashed 5.4 GB of backing files only to find them unchanged. Anything
+// that trusts a checkpoint's identity hashes the file again and fails on a
+// mismatch, so this can only ever skip a refresh, never vouch for bytes.
+func activeFileUnchangedSinceCheckpoint(directory string, state SessionState, chain stateCheckpointChain) (sessionStateFileIdentity, bool) {
+	recorded := chain.checkpoint.Delta
+	path := filepath.Clean(state.DeltaPath)
+	if state.BackingPath != "" {
+		if chain.checkpoint.Backing == nil {
+			return sessionStateFileIdentity{}, false
+		}
+		recorded = *chain.checkpoint.Backing
+		path = filepath.Clean(state.BackingPath)
+	}
+	if recorded.Path != path || validateCheckpointFileIdentity(recorded) != nil {
+		return sessionStateFileIdentity{}, false
+	}
+	checkpointInfo, err := os.Lstat(filepath.Join(directory, stateGenerationsDirectoryName, chain.catalog.Checkpoint))
+	if err != nil || !checkpointInfo.Mode().IsRegular() {
+		return sessionStateFileIdentity{}, false
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != recorded.Bytes {
+		return sessionStateFileIdentity{}, false
+	}
+	changed, ok := fileChangeTime(info)
+	if !ok || !changed.Before(checkpointInfo.ModTime()) {
+		return sessionStateFileIdentity{}, false
+	}
+	return recorded, true
 }
 
 func refreshedActiveIdentity(path string, provided *sessionStateFileIdentity) (sessionStateFileIdentity, error) {

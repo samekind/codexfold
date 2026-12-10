@@ -62,7 +62,10 @@ func TestFSMigrateCancellationAfterManagedPublishRecoversWithoutMismatch(t *test
 	stateObserved := make(chan error, 1)
 	go func() {
 		statePath := filepath.Join(store, "fs", "sessions", "session", "state.json")
-		deadline := time.Now().Add(5 * time.Second)
+		// The migration first runs the native writer probe, a system-wide
+		// lsof that takes tens of seconds on a busy machine; the loop ends as
+		// soon as the state appears.
+		deadline := time.Now().Add(2 * time.Minute)
 		for time.Now().Before(deadline) {
 			if _, stateErr := vfs.LoadSessionState(statePath); stateErr == nil {
 				cancel()

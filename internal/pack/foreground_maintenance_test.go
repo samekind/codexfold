@@ -170,11 +170,11 @@ func buildGenerations(t *testing.T, root string, count int) []string {
 
 func countSurvivalProofs(t *testing.T) *int {
 	t.Helper()
-	previousWindow, previousHook := storage.MetadataSettleWindow, survivalProofRuns
-	storage.MetadataSettleWindow = 0
+	previousHook := survivalProofRuns
+	previousWindow := storage.SetMetadataSettleWindow(0)
 	runs := 0
 	survivalProofRuns = func() { runs++ }
-	t.Cleanup(func() { storage.MetadataSettleWindow, survivalProofRuns = previousWindow, previousHook })
+	t.Cleanup(func() { storage.SetMetadataSettleWindow(previousWindow); survivalProofRuns = previousHook })
 	return &runs
 }
 
@@ -234,9 +234,8 @@ func TestSurvivalStampIgnoresLinkCountButNotContent(t *testing.T) {
 	root := t.TempDir()
 	generations := buildGenerations(t, root, 1)
 	current := generations[0]
-	previousWindow := storage.MetadataSettleWindow
-	storage.MetadataSettleWindow = 0
-	t.Cleanup(func() { storage.MetadataSettleWindow = previousWindow })
+	previousWindow := storage.SetMetadataSettleWindow(0)
+	t.Cleanup(func() { storage.SetMetadataSettleWindow(previousWindow) })
 	entries, err := os.ReadDir(filepath.Join(root, "packs", current))
 	if err != nil {
 		t.Fatal(err)

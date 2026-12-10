@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"sync/atomic"
 	"time"
 )
 
@@ -195,14 +196,29 @@ func ManagedSessionDeletionProof(ctx context.Context, storeDir string) ([]Manage
 // records is older than the coarsest of those granularities. Until then every
 // check pays for the full proof, which is always correct; the cost is a few
 // extra reloads right after a change, never a missed one.
-var MetadataSettleWindow = 2 * time.Second
+//
+// It is read by background scans, so tests change it with
+// SetMetadataSettleWindow rather than by assignment.
+func MetadataSettleWindow() time.Duration { return time.Duration(metadataSettleWindow.Load()) }
+
+// SetMetadataSettleWindow replaces the window and returns the previous one.
+// Only tests change it.
+func SetMetadataSettleWindow(window time.Duration) time.Duration {
+	return time.Duration(metadataSettleWindow.Swap(int64(window)))
+}
+
+var metadataSettleWindow = func() *atomic.Int64 {
+	var window atomic.Int64
+	window.Store(int64(2 * time.Second))
+	return &window
+}()
 
 // MetadataSettled reports whether every change time in infos is far enough
 // behind readAt, the moment reading began, that no later write could share its
 // clock tick. Nil entries record an absent file and impose nothing. Platforms
 // without a change-time field never settle.
 func MetadataSettled(readAt time.Time, infos ...os.FileInfo) bool {
-	cutoff := readAt.Add(-MetadataSettleWindow)
+	cutoff := readAt.Add(-MetadataSettleWindow())
 	for _, info := range infos {
 		if info == nil {
 			continue

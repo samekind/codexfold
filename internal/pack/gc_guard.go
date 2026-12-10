@@ -557,7 +557,7 @@ func survivalStamp(ctx context.Context, storeDir string, current string, readAt 
 		if err != nil {
 			return err
 		}
-		if !info.ModTime().Before(readAt.Add(-storage.MetadataSettleWindow)) {
+		if !info.ModTime().Before(readAt.Add(-storage.MetadataSettleWindow())) {
 			settled = false
 		}
 		fmt.Fprintf(hash, "pack %s %d %d\n", path, info.Size(), info.ModTime().UnixNano())

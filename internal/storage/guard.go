@@ -119,7 +119,7 @@ func (c *inventoryCache) startRefreshLocked(store string) {
 	c.flight = flight
 	scan := scanInventory
 	go func() {
-		inventory, err := scan(context.Background(), Options{StoreDir: store, AllowMetadataIssues: true})
+		inventory, err := scan(context.Background(), Options{StoreDir: store, AllowMetadataIssues: true, ManifestCache: SharedManifestCache(store)})
 		c.mu.Lock()
 		if err == nil {
 			c.inv, c.loaded, c.loadedAt, c.lastErr = inventory, true, time.Now(), nil

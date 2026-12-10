@@ -1385,6 +1385,7 @@ func newFSServeCommand() *cobra.Command {
 				}
 				return load()
 			}
+			startRequestedStartupCPUProfile(ctx, filepath.Join(store, "service", "logs"), command.ErrOrStderr())
 			initialManagedReloadErr := load()
 			reportManagedReloadSafe(initialManagedReloadErr)
 			managedHeartbeatDone := startManagedStatusHeartbeat(ctx, managedStatus, time.Second)
@@ -1431,6 +1432,7 @@ func newFSServeCommand() *cobra.Command {
 				activityCounter = &mountfs.IOActivityCounter{}
 			}
 			runtimeMemoryMaintenanceDone := startRuntimeMemoryMaintenance(ctx, filesystem)
+			startDiagnosticProfiles(ctx, filepath.Join(store, "service", "logs"), command.ErrOrStderr())
 			namespaceMaintenanceDone := startNamespaceRetirement(ctx, filesystem, store, func() bool {
 				return namespaceFoldingEnabled(flags, enrollmentInterval, runtime.GOOS == "windows")
 			}, command.ErrOrStderr())
@@ -3537,7 +3539,7 @@ func startStorageStatusReporter(
 		}
 		// The reporter only reads, so it may reuse what earlier scans read from
 		// unchanged manifests; decoding all of them took seconds each time.
-		manifests := &storage.ManifestCache{}
+		manifests := storage.SharedManifestCache(store)
 		publishCurrent := func() {
 			inventory, err := scan(ctx, storage.Options{StoreDir: store, AllowMetadataIssues: true, ManifestCache: manifests})
 			if errors.Is(err, context.Canceled) {

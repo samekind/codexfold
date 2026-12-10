@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -10,10 +11,33 @@ import (
 	"github.com/samekind/codexfold/internal/fold"
 )
 
+// View serves a manifest's bytes. It keeps only what reading needs, 48
+// bytes a part (a part's raw size is the difference of its end offsets): every managed session holds one, and keeping the decoded
+// manifest instead (its part kinds, JSON paths, hex digest strings and the
+// slack of slices grown while decoding) took about 360 MB for 2.5 million
+// parts on one machine.
 type View struct {
-	manifest fold.Manifest
-	ends     []int64
-	reader   ObjectReader
+	size   int64
+	parts  []viewPart
+	ends   []int64
+	reader ObjectReader
+}
+
+type viewPart struct {
+	digest [32]byte
+	stored int64
+}
+
+func (v *View) partBytes(index int) int64 {
+	if index == 0 {
+		return v.ends[0]
+	}
+	return v.ends[index] - v.ends[index-1]
+}
+
+func (v *View) ref(index int) fold.ObjectRef {
+	part := v.parts[index]
+	return fold.ObjectRef{SHA256: hex.EncodeToString(part.digest[:]), RawBytes: v.partBytes(index), StoredBytes: part.stored}
 }
 
 func NewView(manifest fold.Manifest, reader ObjectReader) (*View, error) {
@@ -23,7 +47,7 @@ func NewView(manifest fold.Manifest, reader ObjectReader) (*View, error) {
 	if !fold.SupportedManifest(manifest.Version, manifest.Kind) {
 		return nil, fmt.Errorf("unsupported fold manifest version=%d kind=%q", manifest.Version, manifest.Kind)
 	}
-	view := &View{manifest: manifest, reader: reader, ends: make([]int64, len(manifest.Parts))}
+	view := &View{size: manifest.Source.Bytes, reader: reader, parts: make([]viewPart, len(manifest.Parts)), ends: make([]int64, len(manifest.Parts))}
 	var total int64
 	for index, part := range manifest.Parts {
 		if !fold.SupportedPart(manifest.Version, part.Kind) {
@@ -32,6 +56,12 @@ func NewView(manifest fold.Manifest, reader ObjectReader) (*View, error) {
 		if len(part.Object.SHA256) != 64 || part.Object.RawBytes <= 0 {
 			return nil, fmt.Errorf("manifest part %d has invalid object reference", index)
 		}
+		// Readers get the digest back re-encoded, so only a lowercase hex
+		// digest, the form every writer produces, survives the round trip.
+		if n, err := hex.Decode(view.parts[index].digest[:], []byte(part.Object.SHA256)); err != nil || n != 32 || hex.EncodeToString(view.parts[index].digest[:]) != part.Object.SHA256 {
+			return nil, fmt.Errorf("manifest part %d has invalid object reference", index)
+		}
+		view.parts[index].stored = part.Object.StoredBytes
 		if part.Object.RawBytes > int64(^uint64(0)>>1)-total {
 			return nil, errors.New("manifest byte length overflows int64")
 		}
@@ -44,7 +74,7 @@ func NewView(manifest fold.Manifest, reader ObjectReader) (*View, error) {
 	return view, nil
 }
 
-func (v *View) Size() int64 { return v.manifest.Source.Bytes }
+func (v *View) Size() int64 { return v.size }
 
 func (v *View) ReadAt(ctx context.Context, destination []byte, offset int64) (int, error) {
 	if offset < 0 {
@@ -75,15 +105,16 @@ func (v *View) ReadAt(ctx context.Context, destination []byte, offset int64) (in
 		if partIndex > 0 {
 			partStart = v.ends[partIndex-1]
 		}
-		part := v.manifest.Parts[partIndex]
+		part := v.parts[partIndex]
+		partBytes := v.partBytes(partIndex)
 		inside := offset - partStart
-		remaining := part.Object.RawBytes - inside
+		remaining := partBytes - inside
 		need := len(destination) - written
 		if int64(need) > remaining {
 			need = int(remaining)
 		}
 		partDestinationStart := written
-		n, err := v.reader.ReadAt(ctx, part.Object, destination[written:written+need], inside)
+		n, err := v.reader.ReadAt(ctx, v.ref(partIndex), destination[written:written+need], inside)
 		if n < 0 || n > need {
 			return written, fmt.Errorf("object reader returned invalid byte count %d for request %d", n, need)
 		}
@@ -98,25 +129,26 @@ func (v *View) ReadAt(ctx context.Context, destination []byte, offset int64) (in
 		if err != nil && !errors.Is(err, io.EOF) {
 			return written, fmt.Errorf("read manifest part %d: %w", partIndex, err)
 		}
-		if inside == 0 && int64(need) == part.Object.RawBytes {
+		if inside == 0 && int64(need) == partBytes {
 			source := destination[partDestinationStart : partDestinationStart+need]
-			for written < len(destination) && partIndex+1 < len(v.manifest.Parts) {
+			for written < len(destination) && partIndex+1 < len(v.parts) {
 				if err := ctx.Err(); err != nil {
 					return written, err
 				}
-				next := v.manifest.Parts[partIndex+1]
-				if !sameObjectBytes(part.Object, next.Object) {
+				next := v.parts[partIndex+1]
+				nextBytes := v.partBytes(partIndex + 1)
+				if next.digest != part.digest || nextBytes != partBytes {
 					break
 				}
 				repeatedBytes := len(destination) - written
-				if int64(repeatedBytes) > next.Object.RawBytes {
-					repeatedBytes = int(next.Object.RawBytes)
+				if int64(repeatedBytes) > nextBytes {
+					repeatedBytes = int(nextBytes)
 				}
 				copy(destination[written:written+repeatedBytes], source[:repeatedBytes])
 				written += repeatedBytes
 				offset += int64(repeatedBytes)
 				partIndex++
-				if int64(repeatedBytes) < next.Object.RawBytes {
+				if int64(repeatedBytes) < nextBytes {
 					break
 				}
 			}
@@ -127,8 +159,4 @@ func (v *View) ReadAt(ctx context.Context, destination []byte, offset int64) (in
 		return written, io.EOF
 	}
 	return written, nil
-}
-
-func sameObjectBytes(first fold.ObjectRef, second fold.ObjectRef) bool {
-	return first.SHA256 == second.SHA256 && first.RawBytes == second.RawBytes
 }

@@ -3,12 +3,15 @@ package vfs
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/samekind/codexfold/internal/fold"
 )
@@ -984,5 +987,77 @@ func sessionOptions(root string, manifest fold.Manifest, reader memoryReader) Se
 	return SessionOptions{
 		Root: root, ManifestPath: fold.ManifestPath(root, manifest.Session.ID), Manifest: manifest, Reader: reader,
 		NativeSnapshot: NativeFile{Path: manifest.Session.RolloutPath, Bytes: manifest.Source.Bytes, SHA256: manifest.Source.SHA256},
+	}
+}
+
+func TestCheckpointRefreshHashesOnlyAnActiveFileChangedSinceItsCheckpoint(t *testing.T) {
+	root := t.TempDir()
+	manifest, reader, _ := sessionFixture(t, root)
+	session := openFixtureSession(t, root, manifest, reader, nil)
+	writer, err := session.OpenWriter()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Append(context.Background(), []byte("{\"appended\":1}\n")); err != nil {
+		_ = writer.Close()
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	state := session.State()
+	directory := filepath.Join(root, "fs", "sessions", manifest.Session.ID)
+	statePath := filepath.Join(directory, "state.json")
+	// The checkpoint is written after the file's last change. On a
+	// filesystem with coarse timestamps both can share a tick; make the
+	// order explicit, as it is on a real store between sessions.
+	chain, err := loadCatalogStateCheckpoint(directory, state.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpointPath := filepath.Join(directory, stateGenerationsDirectoryName, chain.catalog.Checkpoint)
+	later := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(checkpointPath, later, later); err != nil {
+		t.Fatal(err)
+	}
+	var hashed int64
+	stateCheckpointBytesHashed = func(bytes int64) { hashed += bytes }
+	t.Cleanup(func() { stateCheckpointBytesHashed = nil })
+	if err := refreshSessionStateCheckpoint(statePath, state); err != nil {
+		t.Fatal(err)
+	}
+	if hashed != 0 {
+		t.Fatalf("an unchanged active file was hashed again: %d bytes", hashed)
+	}
+
+	// Rewritten in place at the same size: its change time moves past the
+	// checkpoint, so it is hashed and the checkpoint records the new bytes.
+	data, err := os.ReadFile(state.DeltaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewritten := bytes.ToUpper(data)
+	if bytes.Equal(rewritten, data) {
+		t.Fatal("fixture delta has nothing to rewrite")
+	}
+	if err := os.Chtimes(checkpointPath, time.Now().Add(-time.Hour), time.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(state.DeltaPath, rewritten, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshSessionStateCheckpoint(statePath, state); err != nil {
+		t.Fatal(err)
+	}
+	if hashed != int64(len(rewritten)) {
+		t.Fatalf("a rewritten active file hashed %d bytes, want %d", hashed, len(rewritten))
+	}
+	refreshed, err := loadCatalogStateCheckpoint(directory, state.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := sha256.Sum256(rewritten)
+	if refreshed.checkpoint.Delta.SHA256 != hex.EncodeToString(want[:]) {
+		t.Fatal("the checkpoint did not record the rewritten bytes")
 	}
 }
