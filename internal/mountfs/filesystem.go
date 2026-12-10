@@ -139,6 +139,12 @@ type fileHandle struct {
 	appendStream bool
 	appendFloor  int64
 	appendOffset int64
+	// unsynced is set by every change made through this handle and cleared
+	// when this handle is synced, so a volume sync skips handles that wrote
+	// nothing since: Go's Sync is F_FULLFSYNC on macOS, which flushes the
+	// whole drive cache. The handle is then also in Filesystem.unsynced.
+	unsynced bool
+	id       uint64
 }
 
 type directoryState struct {
@@ -147,7 +153,11 @@ type directoryState struct {
 }
 
 type Filesystem struct {
-	mu               sync.RWMutex
+	mu sync.RWMutex
+	// unsyncedMu guards unsynced, the handles a volume sync has to visit. It
+	// is taken last: nothing else is locked while it is held.
+	unsyncedMu       sync.Mutex
+	unsynced         map[uint64]*fileHandle
 	loadMu           sync.Mutex
 	renameMu         sync.RWMutex
 	namespaceStore   string
@@ -1178,7 +1188,7 @@ func (f *Filesystem) Open(name string, flags int) (uint64, syscall.Errno) {
 			f.mu.Lock()
 			handleID := f.next
 			f.next++
-			f.handles[handleID] = &fileHandle{path: cleanPath(name), nativePath: nativePath, folded: reader}
+			f.handles[handleID] = &fileHandle{id: handleID, path: cleanPath(name), nativePath: nativePath, folded: reader}
 			f.mu.Unlock()
 			return handleID, 0
 		}
@@ -1207,7 +1217,7 @@ func (f *Filesystem) Open(name string, flags int) (uint64, syscall.Errno) {
 		handleID := f.next
 		f.next++
 		f.handles[handleID] = &fileHandle{
-			path: cleanPath(name), native: native, nativePath: nativePath, nativeAppend: state,
+			id: handleID, path: cleanPath(name), native: native, nativePath: nativePath, nativeAppend: state,
 			// macOS may strip O_APPEND before invoking FUSE. Every writable
 			// canonical JSONL handle therefore uses positional transaction staging.
 			append: writable && nativeTransactionPath(cleanPath(name)),
@@ -1240,6 +1250,7 @@ func (f *Filesystem) Open(name string, flags int) (uint64, syscall.Errno) {
 		}
 		handle.write = writer
 		if flags&os.O_TRUNC != 0 {
+			handle.unsynced = true
 			if err := writer.Truncate(context.Background(), 0); err != nil {
 				_ = writer.Close()
 				if handle.read != nil {
@@ -1252,10 +1263,42 @@ func (f *Filesystem) Open(name string, flags int) (uint64, syscall.Errno) {
 	f.mu.Lock()
 	handleID := f.next
 	f.next++
+	handle.id = handleID
 	f.handles[handleID] = handle
 	f.mu.Unlock()
+	if handle.unsynced {
+		handle.mu.Lock()
+		handle.unsynced = false
+		f.markUnsyncedLocked(handle)
+		handle.mu.Unlock()
+	}
 	releaseOwner = false
 	return handleID, 0
+}
+
+// markUnsyncedLocked records a change made through handle, whose mu is held.
+func (f *Filesystem) markUnsyncedLocked(handle *fileHandle) {
+	if handle.unsynced {
+		return
+	}
+	handle.unsynced = true
+	f.unsyncedMu.Lock()
+	if f.unsynced == nil {
+		f.unsynced = make(map[uint64]*fileHandle)
+	}
+	f.unsynced[handle.id] = handle
+	f.unsyncedMu.Unlock()
+}
+
+// markSyncedLocked records that handle, whose mu is held, has been synced.
+func (f *Filesystem) markSyncedLocked(handle *fileHandle) {
+	if !handle.unsynced {
+		return
+	}
+	handle.unsynced = false
+	f.unsyncedMu.Lock()
+	delete(f.unsynced, handle.id)
+	f.unsyncedMu.Unlock()
 }
 
 func (f *Filesystem) Read(handleID uint64, destination []byte, offset int64) (int, syscall.Errno) {
@@ -1515,6 +1558,7 @@ func (f *Filesystem) Write(handleID uint64, data []byte, offset int64) (int, sys
 	}
 	handle.mu.Lock()
 	defer handle.mu.Unlock()
+	f.markUnsyncedLocked(handle)
 	if handle.native != nil {
 		var n int
 		var err error
@@ -1595,6 +1639,7 @@ func (f *Filesystem) Truncate(handleID uint64, size int64) syscall.Errno {
 	}
 	handle.mu.Lock()
 	defer handle.mu.Unlock()
+	f.markUnsyncedLocked(handle)
 	if handle.native != nil {
 		f.markNativeInternalMutation(handle.nativePath)
 		return errnoFor(handle.nativeAppend.Truncate(size))
@@ -1635,6 +1680,7 @@ func (f *Filesystem) TruncatePath(name string, size int64) syscall.Errno {
 	defer owner.release()
 	if handle := f.lockActiveWriter(session); handle != nil {
 		defer handle.mu.Unlock()
+		f.markUnsyncedLocked(handle)
 		if err := handle.write.Truncate(context.Background(), size); err != nil {
 			return errnoFor(err)
 		}
@@ -1685,23 +1731,36 @@ func (f *Filesystem) lockActiveWriter(session *vfs.Session) *fileHandle {
 }
 
 func (f *Filesystem) Fsync(handleID uint64) syscall.Errno {
+	return f.fsync(handleID, false)
+}
+
+// fsync syncs one handle. onlyWritten skips a handle that changed nothing
+// since it was last synced; an explicit fsync of a handle always syncs.
+func (f *Filesystem) fsync(handleID uint64, onlyWritten bool) syscall.Errno {
 	handle, errno := f.handle(handleID)
 	if errno != 0 {
 		return errno
 	}
 	handle.mu.Lock()
 	defer handle.mu.Unlock()
-	if handle.native != nil {
-		if handle.append {
-			f.markNativeInternalMutation(handle.nativePath)
-			return errnoFor(handle.nativeAppend.CommitAvailable())
-		}
-		return errnoFor(handle.native.Sync())
-	}
-	if handle.write == nil {
+	if onlyWritten && !handle.unsynced {
 		return 0
 	}
-	return errnoFor(handle.write.Sync())
+	var err error
+	switch {
+	case handle.native != nil && handle.append:
+		f.markNativeInternalMutation(handle.nativePath)
+		err = handle.nativeAppend.CommitAvailable()
+	case handle.native != nil:
+		err = handle.native.Sync()
+	case handle.write != nil:
+		err = handle.write.Sync()
+	}
+	if err != nil {
+		return errnoFor(err)
+	}
+	f.markSyncedLocked(handle)
+	return 0
 }
 
 func (f *Filesystem) Flush(handleID uint64) syscall.Errno {
@@ -1735,6 +1794,9 @@ func (f *Filesystem) Release(handleID uint64) syscall.Errno {
 	}
 	handle.mu.Lock()
 	defer handle.mu.Unlock()
+	// Release commits and closes what the handle wrote; a volume sync has
+	// nothing left to do for it.
+	f.markSyncedLocked(handle)
 	if handle.folded != nil {
 		return errnoFor(handle.folded.Close())
 	}
@@ -2104,15 +2166,18 @@ func (f *Filesystem) Rmdir(name string) syscall.Errno {
 	return 0
 }
 
+// SyncAll serves a volume sync. FSKit asks for one often (over a hundred a
+// second while Codex works), so only handles that changed something since
+// they were last synced are synced; the others have nothing to flush.
 func (f *Filesystem) SyncAll() syscall.Errno {
-	f.mu.RLock()
-	handles := make([]uint64, 0, len(f.handles))
-	for handleID := range f.handles {
+	f.unsyncedMu.Lock()
+	handles := make([]uint64, 0, len(f.unsynced))
+	for handleID := range f.unsynced {
 		handles = append(handles, handleID)
 	}
-	f.mu.RUnlock()
+	f.unsyncedMu.Unlock()
 	for _, handleID := range handles {
-		if errno := f.Fsync(handleID); errno != 0 && errno != syscall.EBADF {
+		if errno := f.fsync(handleID, true); errno != 0 && errno != syscall.EBADF {
 			return errno
 		}
 	}

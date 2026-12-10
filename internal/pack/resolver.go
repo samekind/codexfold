@@ -1,7 +1,6 @@
 package pack
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -381,25 +380,7 @@ func validateResolverBounds(shared *resolverResources, packSizes map[string]int6
 	if shared.v3 == nil {
 		return validatePackedBlockBounds(shared.index, packSizes)
 	}
-	var previous [32]byte
-	for position := int64(0); position < shared.v3.meta.ObjectCount; position++ {
-		record, err := shared.v3.readObjectRecord(position)
-		if err != nil {
-			return err
-		}
-		if position > 0 && bytes.Compare(previous[:], record.Digest[:]) >= 0 {
-			return errors.New("pack v3 object index is not strictly sorted")
-		}
-		previous = record.Digest
-		object, err := shared.v3.objectAt(position)
-		if err != nil {
-			return err
-		}
-		if err := validateObjectBlockBounds(object, packSizes); err != nil {
-			return err
-		}
-	}
-	return nil
+	return shared.v3.validate(packSizes)
 }
 
 func resolverPackSizes(packs map[string]*os.File) (map[string]int64, error) {
@@ -457,14 +438,27 @@ func (r *Resolver) HasDigest(digest string) bool {
 	return err == nil && ok
 }
 
+// HasObject is asked before each read of a mounted file, so it shares the
+// read path's lookup cache.
 func (r *Resolver) HasObject(ref fold.ObjectRef) bool {
-	object, ok, err := r.lookupObject(ref.SHA256)
+	object, ok, err := r.lookupObjectForRead(ref.SHA256)
 	return err == nil && ok && object.RawBytes == ref.RawBytes
 }
 
 func (r *Resolver) lookupObject(digest string) (Object, bool, error) {
 	if r.v3 != nil {
 		return r.v3.lookup(digest)
+	}
+	object, ok := r.objects[digest]
+	return object, ok, nil
+}
+
+// lookupObjectForRead serves reads of mounted files, which look the same
+// objects up again and again. Bulk passes over every object use lookupObject
+// so they do not push those out.
+func (r *Resolver) lookupObjectForRead(digest string) (Object, bool, error) {
+	if r.v3 != nil {
+		return r.v3.lookupCached(digest)
 	}
 	object, ok := r.objects[digest]
 	return object, ok, nil
@@ -477,7 +471,7 @@ func (r *Resolver) ReadAt(ctx context.Context, ref fold.ObjectRef, destination [
 	if len(destination) == 0 {
 		return 0, nil
 	}
-	object, ok, lookupErr := r.lookupObject(ref.SHA256)
+	object, ok, lookupErr := r.lookupObjectForRead(ref.SHA256)
 	if lookupErr != nil {
 		return 0, lookupErr
 	}
@@ -530,7 +524,7 @@ type objectStream struct {
 }
 
 func (r *Resolver) OpenObject(ctx context.Context, ref fold.ObjectRef) (io.ReadCloser, error) {
-	object, ok, lookupErr := r.lookupObject(ref.SHA256)
+	object, ok, lookupErr := r.lookupObjectForRead(ref.SHA256)
 	if lookupErr != nil {
 		return nil, lookupErr
 	}
