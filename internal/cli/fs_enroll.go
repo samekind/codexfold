@@ -1042,13 +1042,11 @@ func runEnrollmentMaintenance(ctx context.Context, home string, store string, ne
 	return runEnrollmentMaintenanceWithProgress(ctx, home, store, newlyApplied, retireNative, nil)
 }
 
-// enrollmentReportManifests serves the two inventories a maintenance pass
-// takes only to report how much it reclaimed. They decide nothing, so they
-// may reuse what earlier scans read from unchanged manifests.
-var enrollmentReportManifests = &storage.ManifestCache{}
-
 func runEnrollmentMaintenanceWithProgress(ctx context.Context, home string, store string, newlyApplied int, retireNative bool, progress func(int, int, int)) (FSEnrollmentMaintenanceResult, error) {
-	beforeInventory, beforeInventoryErr := storage.Scan(ctx, storage.Options{StoreDir: store, AllowMetadataIssues: true, ManifestCache: enrollmentReportManifests})
+	// The inventories before and after are taken only to report how much the
+	// pass reclaimed. They decide nothing, so they share what other scans read
+	// from unchanged manifests.
+	beforeInventory, beforeInventoryErr := storage.Scan(ctx, storage.Options{StoreDir: store, AllowMetadataIssues: true, ManifestCache: storage.SharedManifestCache(store)})
 	batch := &nativeRetirementBatch{}
 	defer batch.Close()
 	ctx = context.WithValue(ctx, nativeRetirementBatchKey{}, batch)
@@ -1214,7 +1212,7 @@ func runEnrollmentMaintenanceWithProgress(ctx context.Context, home string, stor
 		report()
 	}
 	if beforeInventoryErr == nil {
-		if after, err := storage.Scan(ctx, storage.Options{StoreDir: store, AllowMetadataIssues: true, ManifestCache: enrollmentReportManifests}); err == nil && beforeInventory.TotalPhysicalBytes > after.TotalPhysicalBytes {
+		if after, err := storage.Scan(ctx, storage.Options{StoreDir: store, AllowMetadataIssues: true, ManifestCache: storage.SharedManifestCache(store)}); err == nil && beforeInventory.TotalPhysicalBytes > after.TotalPhysicalBytes {
 			result.ActualReclaimedBytes = beforeInventory.TotalPhysicalBytes - after.TotalPhysicalBytes
 		}
 	}

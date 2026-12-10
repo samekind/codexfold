@@ -51,8 +51,22 @@ pre-1.0, so a minor version may contain compatibility changes.
   size; raw sizes come from the end offsets it already kept). On one
   machine the daemon's physical footprint went from 615 MB to 342 MB and its
   startup peak from 1.4 GB to under 1 GB.
+- A service start does about a third less work (25 s to 17 s of CPU in its
+  first minute on one machine):
+  - Opening a session no longer re-hashes its active delta or backing file
+    when the file's size matches its checkpoint and it has not changed
+    since that checkpoint was written (by its inode change time). Every
+    start had re-read 5.4 GB of backing files to find them unchanged.
+  - The storage status report, the enrollment report and the inventory
+    that prices foreground copy-on-write share one manifest cache, kept in
+    `<store>/service/cache` across restarts. Each used to decode every
+    manifest on its own, the pricing inventory every 2 minutes while Codex
+    wrote, and every start decoded all 1.2 GB again: the first scan after a
+    start went from 6.7 s to 1.3 s.
 - `kill -USR1 <daemon pid>` writes heap and goroutine profiles of the
-  running service to `<store>/service/logs` for `go tool pprof`.
+  running service to `<store>/service/logs` for `go tool pprof`, and a file
+  named `startup-cpu-profile.request` in that directory makes the next
+  start record a CPU profile of its first minute there.
 
 ## [0.4.0-beta.3] - 2026-12-09
 
