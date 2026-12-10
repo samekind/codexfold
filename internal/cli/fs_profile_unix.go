@@ -17,20 +17,26 @@ import (
 )
 
 // startDiagnosticProfiles writes heap and goroutine profiles of the running
-// daemon into directory whenever it receives SIGUSR1 (kill -USR1 <pid>), for
-// `go tool pprof`. Nothing else uses that signal; without this handler it
-// would end the process.
+// daemon into directory whenever it receives SIGUSR1 (kill -USR1 <pid>), and
+// a CPU profile of the next diagnosticCPUProfileDuration on SIGUSR2, for
+// `go tool pprof`. Nothing else uses those signals; without this handler
+// they would end the process.
 func startDiagnosticProfiles(ctx context.Context, directory string, diagnostics io.Writer) {
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGUSR1)
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGUSR1, syscall.SIGUSR2)
 	go func() {
 		defer signal.Stop(signals)
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-signals:
+			case received := <-signals:
 				stamp := time.Now().UTC().Format("20060102-150405")
+				if received == syscall.SIGUSR2 {
+					path := filepath.Join(directory, fmt.Sprintf("cpu-%d-%s.pprof", os.Getpid(), stamp))
+					go writeCPUProfile(ctx, path, diagnosticCPUProfileDuration, diagnostics)
+					continue
+				}
 				for _, name := range []string{"heap", "goroutine"} {
 					path := filepath.Join(directory, fmt.Sprintf("%s-%d-%s.pprof", name, os.Getpid(), stamp))
 					if err := writeProfile(name, path); err != nil {
@@ -55,3 +61,5 @@ func writeProfile(name string, path string) error {
 	writeErr := pprof.Lookup(name).WriteTo(file, 0)
 	return errors.Join(writeErr, file.Close())
 }
+
+const diagnosticCPUProfileDuration = 30 * time.Second

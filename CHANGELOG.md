@@ -64,7 +64,8 @@ pre-1.0, so a minor version may contain compatibility changes.
     wrote, and every start decoded all 1.2 GB again: the first scan after a
     start went from 6.7 s to 1.3 s.
 - `kill -USR1 <daemon pid>` writes heap and goroutine profiles of the
-  running service to `<store>/service/logs` for `go tool pprof`, and a file
+  running service to `<store>/service/logs` for `go tool pprof`,
+  `kill -USR2 <daemon pid>` a CPU profile of the next 30 s, and a file
   named `startup-cpu-profile.request` in that directory makes the next
   start record a CPU profile of its first minute there.
 
