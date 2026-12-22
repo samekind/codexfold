@@ -149,7 +149,7 @@ func (f *fuseFilesystem) Open(name string, flags int) (int, uint64) {
 	}
 	translated := translateOpenFlags(flags)
 	handle, errno := f.operations().Open(name, translated)
-	if errno == syscall.EBUSY && writableSession(name, flags) {
+	if errno == syscall.EBUSY && writableOpen(name, flags) {
 		retryFor := 250 * time.Millisecond
 		if runtime.GOOS == "windows" {
 			// Recovery promotes newly discovered read-only sessions on
@@ -187,7 +187,7 @@ func (f *fuseFilesystem) OpenEx(name string, info *fuse.FileInfo_t) int {
 	result, handle := f.Open(name, info.Flags)
 	if result == 0 {
 		info.Fh = handle
-		info.DirectIo = writableSession(name, info.Flags)
+		info.DirectIo = writableOpen(name, info.Flags)
 		f.record(fmt.Sprintf("open_config kind=%s handle=%d direct_io=%t", operationKind(name), handle, info.DirectIo))
 	}
 	return result
@@ -197,7 +197,7 @@ func (f *fuseFilesystem) CreateEx(name string, _ uint32, info *fuse.FileInfo_t) 
 	result, handle := f.Create(name, info.Flags, 0o600)
 	if result == 0 {
 		info.Fh = handle
-		info.DirectIo = writableSession(name, info.Flags)
+		info.DirectIo = writableOpen(name, info.Flags)
 		f.record(fmt.Sprintf("create_config kind=%s handle=%d direct_io=%t", operationKind(name), handle, info.DirectIo))
 	}
 	return result
@@ -516,14 +516,14 @@ func operationKind(name string) string {
 	base := filepath.Base(name)
 	if strings.HasPrefix(base, "._") {
 		kind = "appledouble"
-	} else if strings.HasSuffix(base, ".jsonl") {
-		kind = "session"
+	} else if base != "." && base != "/" {
+		kind = "file"
 	}
 	return kind
 }
 
-func writableSession(name string, flags int) bool {
-	return operationKind(name) == "session" && flags&fuse.O_ACCMODE != fuse.O_RDONLY
+func writableOpen(name string, flags int) bool {
+	return operationKind(name) == "file" && flags&fuse.O_ACCMODE != fuse.O_RDONLY
 }
 
 func translateOpenFlags(flags int) int {

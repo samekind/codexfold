@@ -11,6 +11,8 @@ import (
 
 	"github.com/samekind/codexfold/internal/codex"
 	"github.com/samekind/codexfold/internal/mountfs"
+	"github.com/samekind/codexfold/internal/nativezst"
+	"github.com/samekind/codexfold/internal/nsroots"
 )
 
 // enrollmentCandidate is one native rollout file eligible for folding.
@@ -37,8 +39,8 @@ func scanEnrollmentCandidates(home, nativeRoot, store string) ([]codex.Session, 
 	}
 	sessions := make([]codex.Session, 0)
 	candidates := make(map[string]enrollmentCandidate)
-	for _, top := range []string{"sessions", "archived_sessions"} {
-		root := filepath.Join(nativeRoot, top)
+	for _, top := range nsroots.All() {
+		root := filepath.Join(nativeRoot, top.Name)
 		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				if errors.Is(walkErr, os.ErrNotExist) {
@@ -53,7 +55,7 @@ func scanEnrollmentCandidates(home, nativeRoot, store string) ([]codex.Session, 
 				}
 				return nil
 			}
-			if !entry.Type().IsRegular() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".jsonl") {
+			if !entry.Type().IsRegular() || strings.HasPrefix(name, ".") {
 				return nil
 			}
 			relative, err := filepath.Rel(nativeRoot, path)
@@ -68,6 +70,11 @@ func scanEnrollmentCandidates(home, nativeRoot, store string) ([]codex.Session, 
 			if err != nil || info.Size() == 0 {
 				return nil
 			}
+			// Compressed bytes have nothing to share. The .zst folder stores
+			// what is inside them instead.
+			if nativezst.IsCompressed(path) {
+				return nil
+			}
 			identity := mountfs.NativeFileIdentity(info)
 			digest := sha256.Sum256([]byte(route + "\x00" + identity.Object))
 			key := "candidate-" + hex.EncodeToString(digest[:16])
@@ -76,7 +83,7 @@ func scanEnrollmentCandidates(home, nativeRoot, store string) ([]codex.Session, 
 				ID:          key,
 				RolloutPath: homeRolloutPath(home, route),
 				UpdatedAt:   info.ModTime().Unix(),
-				Archived:    top == "archived_sessions",
+				Archived:    top.Archived,
 			})
 			return nil
 		})

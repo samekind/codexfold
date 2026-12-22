@@ -32,7 +32,6 @@ const (
 	MarkerAttribute = "user.codexfold.native-zst"
 	MarkerKind      = "codexfold-native-zst"
 	MarkerVersion   = 1
-	Suffix          = ".jsonl.zst"
 	manifestDir     = "native-zst"
 	stateDir        = "native-zst"
 	maxMarkerBytes  = 4 << 10
@@ -144,11 +143,6 @@ func ManifestPath(store string, marker Marker) (string, error) {
 }
 
 func StateRoot(store string) string { return filepath.Join(store, stateDir) }
-
-// IsCandidateName reports whether a file name is a Codex-compressed rollout.
-func IsCandidateName(name string) bool {
-	return strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, Suffix) && !strings.HasPrefix(name, "._")
-}
 
 func validDigest(value string) bool {
 	decoded, err := hex.DecodeString(value)

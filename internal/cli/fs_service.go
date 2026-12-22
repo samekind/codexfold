@@ -18,6 +18,7 @@ import (
 	"github.com/samekind/codexfold/internal/buildid"
 	"github.com/samekind/codexfold/internal/codex"
 	"github.com/samekind/codexfold/internal/mountfs"
+	"github.com/samekind/codexfold/internal/nsroots"
 	"github.com/samekind/codexfold/internal/service"
 	"github.com/samekind/codexfold/internal/storage"
 	"github.com/samekind/codexfold/internal/vfs"
@@ -1873,12 +1874,8 @@ func canonicalRelativeRoute(home string, route string) (string, error) {
 	if err != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 		return "", errors.New("Codex route is outside its home directory")
 	}
-	first, remainder := relative, ""
-	if separator := strings.IndexByte(relative, byte(filepath.Separator)); separator >= 0 {
-		first, remainder = relative[:separator], relative[separator+1:]
-	}
-	if (first != "sessions" && first != "archived_sessions") || remainder == "" || !strings.HasSuffix(remainder, ".jsonl") {
-		return "", errors.New("Codex route is not inside sessions or archived_sessions")
+	if !nsroots.Contains("/" + filepath.ToSlash(relative)) {
+		return "", errors.New("Codex route is not inside a served directory")
 	}
 	return relative, nil
 }

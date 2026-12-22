@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/samekind/codexfold/internal/nsroots"
 	"github.com/samekind/codexfold/internal/sessionns"
 	"github.com/samekind/codexfold/internal/vfs"
 )
@@ -105,7 +106,7 @@ func waitForCanonicalNamespacePassthrough(ctx context.Context, home string, moun
 func probeCanonicalNativePassthroughMetadata(mount string, nativeRoot string, requireSize bool, hidden map[string]struct{}) error {
 	mount = filepath.Clean(mount)
 	nativeRoot = filepath.Clean(nativeRoot)
-	for _, namespace := range []string{"sessions", "archived_sessions"} {
+	for _, namespace := range nsroots.Names() {
 		nativeBase := filepath.Join(nativeRoot, namespace)
 		mountedBase := filepath.Join(mount, namespace)
 		if err := requireDirectory(nativeBase); err != nil {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"syscall"
@@ -155,18 +156,10 @@ func TestFoldedNativeZstServesOriginalBytes(t *testing.T) {
 	}
 }
 
-func TestFoldedNativeZstIsReadOnlyAndHidesItsMarker(t *testing.T) {
+func TestFoldedNativeZstHidesItsMarker(t *testing.T) {
 	filesystem, source, store, route, _ := foldedZstFixture(t)
 	convertFixture(t, filesystem, source, store, route)
 	filesystem.SetNativeZstSource(source)
-	for _, flags := range []int{os.O_WRONLY, os.O_RDWR, os.O_RDONLY | os.O_TRUNC} {
-		if _, errno := filesystem.Open(route, flags); errno != syscall.EPERM {
-			t.Fatalf("open flags %#x = %v, want EPERM", flags, errno)
-		}
-	}
-	if errno := filesystem.TruncatePath(route, 0); errno != syscall.EPERM {
-		t.Fatalf("truncate = %v, want EPERM", errno)
-	}
 	if _, errno := filesystem.GetXattr(route, nativezst.MarkerAttribute); errno != xattrMissingErrno() {
 		t.Fatalf("marker read through the mount = %v", errno)
 	}
@@ -210,4 +203,49 @@ func TestScanNativeZstFindsFoldedFiles(t *testing.T) {
 	if len(scan.Folded) != 1 || len(scan.Candidates) != 0 {
 		t.Fatalf("scan folded=%d candidates=%d", len(scan.Folded), len(scan.Candidates))
 	}
+}
+
+func TestFoldedNativeZstIsAnOrdinaryFileToItsWriter(t *testing.T) {
+	filesystem, source, store, route, original := foldedZstFixture(t)
+	convertFixture(t, filesystem, source, store, route)
+	filesystem.SetNativeZstSource(source)
+	// Its name means nothing: renamed, it still reads as itself.
+	renamed := path.Join(path.Dir(route), "kept-for-later")
+	if errno := filesystem.Rename(route, renamed); errno != 0 {
+		t.Fatal(errno)
+	}
+	reader, errno := filesystem.Open(renamed, os.O_RDONLY)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	defer filesystem.Release(reader)
+	check := func(want []byte) {
+		t.Helper()
+		got := make([]byte, len(want)+16)
+		n, errno := filesystem.Read(reader, got, 0)
+		if errno != 0 || !bytes.Equal(got[:n], want) {
+			t.Fatalf("read %d bytes errno=%v, want the %d expected ones", n, errno, len(want))
+		}
+	}
+	check(original)
+	writer, errno := filesystem.Open(renamed, os.O_RDWR)
+	if errno != 0 {
+		t.Fatalf("open for writing = %v", errno)
+	}
+	want := append(append([]byte(nil), original...), "tail"...)
+	copy(want[3:], "changed")
+	if _, errno := filesystem.Write(writer, []byte("changed"), 3); errno != 0 {
+		t.Fatal(errno)
+	}
+	if _, errno := filesystem.Write(writer, []byte("tail"), int64(len(original))); errno != 0 {
+		t.Fatal(errno)
+	}
+	if errno := filesystem.Release(writer); errno != 0 {
+		t.Fatal(errno)
+	}
+	check(want)
+	if errno := filesystem.TruncatePath(renamed, 5); errno != 0 {
+		t.Fatal(errno)
+	}
+	check(want[:5])
 }

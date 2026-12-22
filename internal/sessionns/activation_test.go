@@ -4,7 +4,10 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+
+	"github.com/samekind/codexfold/internal/nsroots"
 
 	_ "modernc.org/sqlite"
 )
@@ -83,104 +86,115 @@ func TestActivateRejectsOrdinaryDirectoryThatLooksLikeMount(t *testing.T) {
 	assertFile(t, filepath.Join(home, "archived_sessions", "archived.jsonl"), "archived\n")
 }
 
-func TestActiveNamespaceNormalizesDesktopMountAliasesInStateDatabase(t *testing.T) {
-	root := t.TempDir()
-	home := filepath.Join(root, "home")
+func TestMountPathsKeepWorkingAfterDeactivation(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "用户", ".codex")
 	mount := filepath.Join(home, "fold-fs")
-	nativeRoot := filepath.Join(home, "fold-native")
-	activeRoute := filepath.Join(home, "sessions", "2026", "07", "13", "rollout-session.jsonl")
-	writeFixture(t, activeRoute, "active\n")
-	if err := os.MkdirAll(filepath.Join(home, "archived_sessions"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	for _, directory := range sessionDirectories {
-		if err := os.MkdirAll(filepath.Join(mount, directory), 0o700); err != nil {
+	options := Options{Home: home, Mount: mount, NativeRoot: filepath.Join(home, "fold-native"), MountProbe: healthyMountProbe}
+	writeFixture(t, filepath.Join(home, "sessions", "a.bin"), "kept\n")
+	mounted := filepath.Join(t.TempDir(), "mounted")
+	for _, name := range nsroots.Names() {
+		if err := os.MkdirAll(filepath.Join(mount, name), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	db, err := sql.Open("sqlite", filepath.Join(home, "state_5.sqlite"))
-	if err != nil {
+	// No Codex database, and no archived_sessions yet: neither is needed.
+	if result, err := Activate(options); err != nil || !result.Active {
+		t.Fatalf("activate = %#v err=%v", result, err)
+	}
+	if err := os.Rename(mount, mounted); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`create table threads (id text primary key, rollout_path text not null); insert into threads values ('session', ?)`, activeRoute); err != nil {
-		_ = db.Close()
+	if err := os.Mkdir(mount, 0o500); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
+	result, err := Deactivate(options)
+	if err != nil || result.Active || result.Warning != "" {
+		t.Fatalf("deactivate = %#v err=%v", result, err)
 	}
+	assertFile(t, filepath.Join(home, "sessions", "a.bin"), "kept\n")
+	assertFile(t, filepath.Join(mount, "sessions", "a.bin"), "kept\n")
 
-	options := Options{Home: home, Mount: mount, NativeRoot: nativeRoot, MountProbe: healthyMountProbe}
-	if _, err := Activate(options); err != nil {
-		t.Fatal(err)
+	// The next start clears the way for the mount, and only that.
+	writeFixture(t, filepath.Join(mount, "note"), "mine\n")
+	for range 2 {
+		if err := UnlinkRetiredMount(home); err != nil {
+			t.Fatal(err)
+		}
 	}
-	db, err = sql.Open("sqlite", filepath.Join(home, "state_5.sqlite"))
-	if err != nil {
-		t.Fatal(err)
+	if _, err := os.Lstat(filepath.Join(mount, "sessions")); !os.IsNotExist(err) {
+		t.Fatalf("link was left in the mount point: %v", err)
 	}
-	mountAlias := filepath.Join(mount, "sessions", "2026", "07", "13", "rollout-session.jsonl")
-	if _, err := db.Exec(`update threads set rollout_path = ? where id = 'session'`, mountAlias); err != nil {
-		_ = db.Close()
-		t.Fatal(err)
-	}
-	var normalized string
-	if err := db.QueryRow(`select rollout_path from threads where id = 'session'`).Scan(&normalized); err != nil {
-		_ = db.Close()
-		t.Fatal(err)
-	}
-	if filepath.Clean(normalized) != filepath.Clean(activeRoute) {
-		_ = db.Close()
-		t.Fatalf("normalized route = %q, want %q", normalized, activeRoute)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := Deactivate(options); err != nil {
-		t.Fatal(err)
-	}
-	db, err = sql.Open("sqlite", filepath.Join(home, "state_5.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	var triggers int
-	if err := db.QueryRow(`select count(*) from sqlite_master where type = 'trigger' and name like 'codexfold_normalize_rollout_path_%'`).Scan(&triggers); err != nil {
-		t.Fatal(err)
-	}
-	if triggers != 0 {
-		t.Fatalf("route normalization triggers remained after deactivation: %d", triggers)
-	}
+	assertFile(t, filepath.Join(mount, "note"), "mine\n")
+	assertFile(t, filepath.Join(home, "sessions", "a.bin"), "kept\n")
 }
 
-func TestRouteGuardNormalizesMountAliasesWithUnicodePaths(t *testing.T) {
-	home := filepath.Join(t.TempDir(), "用户", ".codex")
-	mount := filepath.Join(home, "fold-fs")
-	if err := os.MkdirAll(home, 0o700); err != nil {
-		t.Fatal(err)
+func TestLegacyTriggersAreRemovedAndRowsLeftAlone(t *testing.T) {
+	home := t.TempDir()
+	if err := RemoveLegacyTriggers(home); err != nil {
+		t.Fatalf("a home without a database: %v", err)
 	}
 	createStateDatabase(t, home)
-	options := Options{Home: home, Mount: mount, NativeRoot: filepath.Join(home, "fold-native")}
-	if err := installRouteGuard(options); err != nil {
-		t.Fatal(err)
-	}
 	database, err := sql.Open("sqlite", filepath.Join(home, "state_5.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer database.Close()
-	mountAlias := filepath.Join(mount, "archived_sessions", "rollout-session.jsonl")
-	if _, err := database.Exec(`insert into threads values ('session', ?)`, mountAlias); err != nil {
+	if _, err := database.Exec(`insert into threads values ('session', '/mount/sessions/a');
+		create trigger codexfold_normalize_rollout_path_insert after insert on threads begin update threads set rollout_path = 'x'; end;
+		create trigger someone_elses after insert on threads begin select 1; end;`); err != nil {
 		t.Fatal(err)
 	}
-	var normalized string
-	if err := database.QueryRow(`select rollout_path from threads where id = 'session'`).Scan(&normalized); err != nil {
+	if err := RemoveLegacyTriggers(home); err != nil {
 		t.Fatal(err)
 	}
-	want := filepath.Join(home, "archived_sessions", "rollout-session.jsonl")
-	if filepath.Clean(normalized) != filepath.Clean(want) {
-		t.Fatalf("normalized Unicode route = %q, want %q", normalized, want)
+	var triggers, path string
+	if err := database.QueryRow(`select group_concat(name), (select rollout_path from threads) from sqlite_master where type = 'trigger'`).Scan(&triggers, &path); err != nil {
+		t.Fatal(err)
 	}
+	if triggers != "someone_elses" || path != "/mount/sessions/a" {
+		t.Fatalf("triggers=%q path=%q", triggers, path)
+	}
+}
+
+func TestActivateTakesInADirectoryAddedLater(t *testing.T) {
+	home := t.TempDir()
+	mount := filepath.Join(home, "fold-fs")
+	options := Options{Home: home, Mount: mount, NativeRoot: filepath.Join(home, "fold-native"), MountProbe: healthyMountProbe}
+	writeFixture(t, filepath.Join(home, "sessions", "a"), "a\n")
+	writeFixture(t, filepath.Join(home, "drafts", "b"), "b\n")
+	for _, name := range []string{"sessions", "archived_sessions", "drafts"} {
+		if err := os.MkdirAll(filepath.Join(mount, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Activate(options); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, filepath.Join(home, nsroots.Filename), `{"roots":[{"name":"sessions"},{"name":"archived_sessions","archived":true},{"name":"drafts"}]}`)
+	if err := nsroots.Load(home); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = nsroots.Load(t.TempDir()) })
+	status, err := Inspect(options)
+	if err != nil || status.Active || !slices.Equal(status.Missing, []string{"drafts"}) {
+		t.Fatalf("before = %#v err=%v", status, err)
+	}
+	if status, err = Activate(options); err != nil || !status.Active {
+		t.Fatalf("after = %#v err=%v", status, err)
+	}
+	assertLink(t, filepath.Join(home, "drafts"), filepath.Join(mount, "drafts"))
+	assertFile(t, filepath.Join(options.NativeRoot, "sessions", "a"), "a\n")
+	assertFile(t, filepath.Join(options.NativeRoot, "drafts", "b"), "b\n")
+
+	// An interrupted move of the new directory puts back that one alone.
+	if err := writeJournal(options, journal{Version: 1, Action: actionActivate, Roots: []string{"drafts"}}); err != nil {
+		t.Fatal(err)
+	}
+	if status, err = Recover(options); err != nil || !slices.Equal(status.Missing, []string{"drafts"}) {
+		t.Fatalf("recovered = %#v err=%v", status, err)
+	}
+	assertFile(t, filepath.Join(home, "drafts", "b"), "b\n")
+	assertLink(t, filepath.Join(home, "sessions"), filepath.Join(mount, "sessions"))
 }
 
 func TestRecoverRollsBackInterruptedActivation(t *testing.T) {

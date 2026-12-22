@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/samekind/codexfold/internal/nsroots"
 	"github.com/samekind/codexfold/internal/storage"
 )
 
@@ -840,7 +841,7 @@ func cleanSessionDeletionRoute(route string) (string, error) {
 		return "", errors.New("canonical session deletion route is required")
 	}
 	cleaned := path.Clean("/" + strings.TrimPrefix(route, "/"))
-	if cleaned != route || (!strings.HasPrefix(cleaned, "/sessions/") && !strings.HasPrefix(cleaned, "/archived_sessions/")) {
+	if cleaned != route || !nsroots.Contains(cleaned) {
 		return "", errors.New("session deletion route is not a clean canonical session path")
 	}
 	return cleaned, nil

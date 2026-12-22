@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/samekind/codexfold/internal/codex"
 	"github.com/samekind/codexfold/internal/fold"
+	"github.com/samekind/codexfold/internal/nsroots"
 	"github.com/samekind/codexfold/internal/pack"
 	"github.com/samekind/codexfold/internal/scan"
 	"github.com/spf13/cobra"
@@ -39,7 +39,7 @@ func newFoldCommand() *cobra.Command {
 				if !filepath.IsAbs(sourcePath) || !validSessionID(args[0]) {
 					return errors.New("fold --path needs an absolute path and a safe id")
 				}
-				session = codex.Session{ID: args[0], RolloutPath: filepath.Clean(sourcePath), Archived: strings.Contains(filepath.ToSlash(sourcePath), "/archived_sessions/")}
+				session = codex.Session{ID: args[0], RolloutPath: filepath.Clean(sourcePath), Archived: nsroots.Archived(routeFromRolloutPath(sourcePath))}
 			} else {
 				sessions, err := codex.LoadSessions(home)
 				if err != nil {

@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/samekind/codexfold/internal/nsroots"
+
 	_ "modernc.org/sqlite"
 )
 
@@ -27,7 +29,16 @@ type Session struct {
 
 var ErrSessionNotFound = errors.New("Codex session not found")
 
+// ResolveHome finds the Codex home and applies its served-directory settings.
 func ResolveHome(explicit string) (string, error) {
+	home, err := findHome(explicit)
+	if err != nil {
+		return "", err
+	}
+	return home, nsroots.Load(home)
+}
+
+func findHome(explicit string) (string, error) {
 	if strings.TrimSpace(explicit) != "" {
 		return filepath.Clean(explicit), nil
 	}

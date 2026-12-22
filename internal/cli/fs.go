@@ -30,9 +30,11 @@ import (
 	"github.com/samekind/codexfold/internal/fskitstatus"
 	"github.com/samekind/codexfold/internal/mountfs"
 	"github.com/samekind/codexfold/internal/nativezst"
+	"github.com/samekind/codexfold/internal/nsroots"
 	"github.com/samekind/codexfold/internal/pack"
 	"github.com/samekind/codexfold/internal/scan"
 	"github.com/samekind/codexfold/internal/service"
+	"github.com/samekind/codexfold/internal/sessionns"
 	"github.com/samekind/codexfold/internal/storage"
 	"github.com/samekind/codexfold/internal/vfs"
 	"github.com/spf13/cobra"
@@ -641,6 +643,16 @@ func newFSServeCommand() *cobra.Command {
 					return err
 				}
 			}
+			if apply && canonicalNamespace {
+				if err := sessionns.UnlinkRetiredMount(home); err != nil {
+					return fmt.Errorf("prepare the mount point: %w", err)
+				}
+				go func() {
+					if err := sessionns.RemoveLegacyTriggers(home); err != nil {
+						_, _ = fmt.Fprintf(command.ErrOrStderr(), "remove CodexFold's old triggers from Codex's database: %v\n", err)
+					}
+				}()
+			}
 			if frontend == "windows-proxy" && apply {
 				return serveWindowsResidentHost(command, home, store, mount, foreground)
 			}
@@ -715,7 +727,7 @@ func newFSServeCommand() *cobra.Command {
 				defer closer.Close()
 			}
 			if canonicalNamespace {
-				for _, directory := range []string{"sessions", "archived_sessions"} {
+				for _, directory := range nsroots.Names() {
 					if err := os.MkdirAll(filepath.Join(nativeRoot, directory), 0o700); err != nil {
 						return err
 					}
@@ -2139,9 +2151,6 @@ func newFSMigrateCommand() *cobra.Command {
 				if err != nil {
 					return err
 				}
-			}
-			if _, err := mountfs.ValidateNativeRollout(command.Context(), sourcePath); err != nil {
-				return fmt.Errorf("native rollout is not eligible for transparent routing: %w", err)
 			}
 			// Shadow compares every byte and re-hashes the source afterwards.
 			// Random-access stress belongs in filesystem tests, not every cutover.

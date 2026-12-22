@@ -199,3 +199,10 @@ func (w *matchingWriter) Write(p []byte) (int, error) {
 	w.offset += int64(n)
 	return len(p), nil
 }
+
+// IsFrame reports whether file starts with a zstd frame.
+func IsFrame(file io.ReaderAt) bool {
+	var magic [4]byte
+	n, _ := file.ReadAt(magic[:], 0)
+	return n == len(magic) && magic == [4]byte{0x28, 0xb5, 0x2f, 0xfd}
+}

@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/samekind/codexfold/internal/nsroots"
 )
 
 type nativeNamespaceSnapshotEntry struct {
@@ -48,10 +50,10 @@ func (f *Filesystem) WatchNativeNamespace(ctx context.Context) error {
 	if root == "" {
 		return nil
 	}
-	// A new native root may not have either namespace yet. Without these
+	// A new native root may not have every namespace yet. Without these
 	// directory watches, the first mounted mkdir and subsequent native writes
 	// produce no event at all until the daemon is restarted.
-	for _, namespace := range []string{"sessions", "archived_sessions"} {
+	for _, namespace := range nsroots.Names() {
 		if err := os.MkdirAll(filepath.Join(root, namespace), 0o700); err != nil {
 			return fmt.Errorf("prepare native namespace %s: %w", namespace, err)
 		}
@@ -173,13 +175,14 @@ func (f *Filesystem) WatchNativeNamespace(ctx context.Context) error {
 					continue
 				}
 				if watcher.path == root {
-					// Activation replaces both namespace directories after the
+					// Activation replaces the namespace directories after the
 					// daemon has started. Keep their parent watched so a rename or
 					// recreation restores the child watches immediately.
 					externalChange = true
 					fullRescan = true
-					changedSet["/sessions"] = struct{}{}
-					changedSet["/archived_sessions"] = struct{}{}
+					for _, namespace := range nsroots.Names() {
+						changedSet["/"+namespace] = struct{}{}
+					}
 					continue
 				}
 				route, ok := nativeNamespaceRoute(root, watcher.path)
@@ -275,7 +278,7 @@ func (f *Filesystem) WatchNativeNamespace(ctx context.Context) error {
 
 func scanNativeNamespace(root string, watchEntry func(string, os.FileInfo) error) (nativeNamespaceSnapshot, error) {
 	snapshot := make(nativeNamespaceSnapshot)
-	for _, namespace := range []string{"sessions", "archived_sessions"} {
+	for _, namespace := range nsroots.Names() {
 		base := filepath.Join(root, namespace)
 		err := filepath.WalkDir(base, func(name string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -288,7 +291,7 @@ func scanNativeNamespace(root string, watchEntry func(string, os.FileInfo) error
 			if !ok {
 				return nil
 			}
-			rootDirectory := route == "/sessions" || route == "/archived_sessions"
+			rootDirectory := nsroots.Is(route)
 			if !rootDirectory && !nativeNamespaceRefreshCandidate(route) {
 				if entry.IsDir() {
 					return fs.SkipDir

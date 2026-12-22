@@ -14,6 +14,7 @@ import (
 
 	"github.com/samekind/codexfold/internal/codexzstd"
 	"github.com/samekind/codexfold/internal/fold"
+	"github.com/samekind/codexfold/internal/nsroots"
 )
 
 // NativeFile is one folded or foldable file found under the native root.
@@ -50,11 +51,11 @@ type Footprint struct {
 	FoldedEncodedBytes int64 `json:"folded_encoded_bytes"`
 }
 
-// ScanNative walks sessions/ and archived_sessions/ under root. A marker that
+// ScanNative walks the served directories under root. A marker that
 // cannot be read fails the scan: a sweep must never act on a partial view.
 func ScanNative(ctx context.Context, root string) (Scan, error) {
 	scan := Scan{References: make(map[string][]string), Unmarked: make(map[uint64][]NativeFile)}
-	for _, directory := range []string{"sessions", "archived_sessions"} {
+	for _, directory := range nsroots.Names() {
 		err := filepath.WalkDir(filepath.Join(root, directory), func(path string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				if errors.Is(walkErr, fs.ErrNotExist) {
@@ -65,8 +66,6 @@ func ScanNative(ctx context.Context, root string) (Scan, error) {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			// "._" files are never candidates, but a folded file renamed to
-			// such a name still carries its marker and must be seen.
 			if !entry.Type().IsRegular() {
 				return nil
 			}
@@ -80,7 +79,7 @@ func ScanNative(ctx context.Context, root string) (Scan, error) {
 			scan.Footprint.Files++
 			scan.Footprint.PhysicalBytes += allocatedBytes(info)
 			// Every file's marker is read, whatever its name: a folded file
-			// renamed away from the Codex name still needs its manifest, and
+			// that was renamed still needs its manifest, and
 			// one that lost its marker must still be found by inode.
 			marker, folded, err := ReadMarker(path)
 			if errors.Is(err, fs.ErrNotExist) {
@@ -90,7 +89,7 @@ func ScanNative(ctx context.Context, root string) (Scan, error) {
 				return err
 			}
 			file := NativeFile{Path: path, Info: info, Marker: marker, Folded: folded}
-			if !folded && !IsCandidateName(entry.Name()) {
+			if !folded && (strings.HasPrefix(entry.Name(), ".") || !IsCompressed(path)) {
 				scan.Unmarked[inode(info)] = append(scan.Unmarked[inode(info)], file)
 				scan.Footprint.LogicalBytes += info.Size()
 				return nil
@@ -117,6 +116,18 @@ func ScanNative(ctx context.Context, root string) (Scan, error) {
 		}
 	}
 	return scan, nil
+}
+
+// IsCompressed reports whether the file at path holds zstd data, under any
+// name. It only chooses how the file is stored; one that turns out not to be
+// reproducible is left as it is.
+func IsCompressed(path string) bool {
+	file, err := openReadNoFollow(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	return codexzstd.IsFrame(file)
 }
 
 func decodedSize(path string, info os.FileInfo) int64 {

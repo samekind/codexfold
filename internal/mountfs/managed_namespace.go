@@ -23,6 +23,7 @@ import (
 
 	"github.com/samekind/codexfold/internal/dirsync"
 	"github.com/samekind/codexfold/internal/fold"
+	"github.com/samekind/codexfold/internal/nsroots"
 	"github.com/samekind/codexfold/internal/storage"
 	"github.com/samekind/codexfold/internal/vfs"
 )
@@ -117,8 +118,7 @@ type nativeRenameIntent struct {
 }
 
 func namespaceFilePath(name string) bool {
-	return cleanPath(name) == name && name != "" &&
-		(strings.HasPrefix(name, "/sessions/") || strings.HasPrefix(name, "/archived_sessions/"))
+	return cleanPath(name) == name && nsroots.Contains(name)
 }
 
 func readManagedNamespace(store string) (managedNamespace, error) {
@@ -588,7 +588,7 @@ func (f *Filesystem) ResolveManagedRoute(id, route string) error {
 	if _, ok := f.managedNamespace.Unresolved[id]; !ok {
 		return fmt.Errorf("managed session %s has no unresolved route", id)
 	}
-	if !namespaceFilePath(route) || !strings.HasSuffix(route, ".jsonl") {
+	if !namespaceFilePath(route) {
 		return errors.New("unsafe managed route")
 	}
 	for other, entry := range f.managedNamespace.Names {
@@ -746,9 +746,6 @@ func (f *Filesystem) renameManagedLocked(id, oldPath, newPath string) syscall.Er
 	if f.namespaceStore == "" {
 		// Legacy in-memory fixtures and nonpersistent adapters still support
 		// archive/unarchive, but never pretend arbitrary backups are durable.
-		if !canonicalSessionPath(newPath) {
-			return syscall.ENOTSUP
-		}
 		if _, exists := f.paths[newPath]; exists {
 			return syscall.EEXIST
 		}

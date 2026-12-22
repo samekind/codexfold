@@ -8,9 +8,10 @@ import (
 	"testing"
 
 	"github.com/samekind/codexfold/internal/mountfs"
+	"github.com/samekind/codexfold/internal/nsroots"
 )
 
-func TestWindowsRouteGuardNormalizesDriveAndUNCAliases(t *testing.T) {
+func TestDeactivationRewritesDriveAndUNCPaths(t *testing.T) {
 	home := t.TempDir()
 	options := Options{Home: home, Mount: `T:\`, NativeRoot: filepath.Join(home, "native")}
 	db, err := sql.Open("sqlite", filepath.Join(home, "state_5.sqlite"))
@@ -21,14 +22,14 @@ func TestWindowsRouteGuardNormalizesDriveAndUNCAliases(t *testing.T) {
 	if _, err := db.Exec(`create table threads (id text primary key, rollout_path text); insert into threads values ('thread','native')`); err != nil {
 		t.Fatal(err)
 	}
-	if err := installRouteGuard(options); err != nil {
-		t.Fatal(err)
-	}
 	unc := mountfs.WindowsUNCPath(home, options.Mount)
 	for _, root := range []string{`t:\`, `\\?\T:\`, unc, `\\?\UNC\` + unc[2:]} {
-		for _, namespace := range sessionDirectories {
+		for _, namespace := range nsroots.Names() {
 			alias := filepath.Join(root, namespace, "2026", "rollout.jsonl")
 			if _, err := db.Exec(`update threads set rollout_path=? where id='thread'`, alias); err != nil {
+				t.Fatal(err)
+			}
+			if err := linkRetiredMount(options); err != nil {
 				t.Fatal(err)
 			}
 			var actual string
@@ -43,6 +44,9 @@ func TestWindowsRouteGuardNormalizesDriveAndUNCAliases(t *testing.T) {
 	}
 	foreign := `\\unrelated\share\sessions\rollout.jsonl`
 	if _, err := db.Exec(`update threads set rollout_path=? where id='thread'`, foreign); err != nil {
+		t.Fatal(err)
+	}
+	if err := linkRetiredMount(options); err != nil {
 		t.Fatal(err)
 	}
 	var actual string

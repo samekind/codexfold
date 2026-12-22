@@ -26,9 +26,6 @@ func (f *Filesystem) SetNativeZstSource(source *nativezst.Source) {
 // openFoldedNative opens a folded .zst. folded is false for every other file,
 // which then takes the ordinary native path.
 func (f *Filesystem) openFoldedNative(nativePath string, flags int) (*nativezst.Reader, syscall.Errno, bool) {
-	if !strings.HasSuffix(nativePath, nativezst.Suffix) {
-		return nil, 0, false
-	}
 	marker, folded, err := nativezst.ReadMarker(nativePath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, 0, false
@@ -39,9 +36,12 @@ func (f *Filesystem) openFoldedNative(nativePath string, flags int) (*nativezst.
 	if !folded {
 		return nil, 0, false
 	}
-	// Codex only reads, renames and deletes a compressed rollout.
-	if access := flags & (os.O_WRONLY | os.O_RDWR); access != os.O_RDONLY || flags&os.O_TRUNC != 0 {
-		return nil, syscall.EPERM, true
+	if flags&(os.O_WRONLY|os.O_RDWR|os.O_TRUNC) != 0 {
+		// A writer gets an ordinary file with its own bytes back.
+		if err := f.restoreFoldedNative(nativePath); err != nil {
+			return nil, errnoFor(err), true
+		}
+		return nil, 0, false
 	}
 	f.mu.RLock()
 	source := f.nativeZst
@@ -54,6 +54,47 @@ func (f *Filesystem) openFoldedNative(nativePath string, flags int) (*nativezst.
 		return nil, syscall.EIO, true
 	}
 	return reader, 0, true
+}
+
+// restoreFoldedNative turns a folded .zst back into an ordinary file. Handles
+// already reading it move to the file too, so they see what is written next.
+// The caller holds renameMu.
+func (f *Filesystem) restoreFoldedNative(nativePath string) error {
+	f.nativeZstRestoreMu.Lock()
+	defer f.nativeZstRestoreMu.Unlock()
+	if _, folded, err := nativezst.ReadMarker(nativePath); err != nil || !folded {
+		return err
+	}
+	f.mu.RLock()
+	source := f.nativeZst
+	var readers []*fileHandle
+	for _, handle := range f.handles {
+		if handle.nativePath == nativePath {
+			readers = append(readers, handle)
+		}
+	}
+	f.mu.RUnlock()
+	if source == nil {
+		return syscall.EIO
+	}
+	f.markNativeInternalMutation(nativePath)
+	if err := nativezst.Restore(context.Background(), source, nativePath); err != nil {
+		return err
+	}
+	for _, handle := range readers {
+		handle.mu.Lock()
+		if folded := handle.folded; folded != nil {
+			native, err := openNativeBacking(nativePath, os.O_RDONLY, 0)
+			if err != nil {
+				handle.mu.Unlock()
+				return err
+			}
+			handle.native, handle.folded = native, nil
+			_ = folded.Close()
+		}
+		handle.mu.Unlock()
+	}
+	return nil
 }
 
 func (f *Filesystem) nativeZstRoot() string {

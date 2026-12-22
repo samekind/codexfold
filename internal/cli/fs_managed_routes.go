@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -15,6 +14,7 @@ import (
 	"github.com/samekind/codexfold/internal/codex"
 	"github.com/samekind/codexfold/internal/fold"
 	"github.com/samekind/codexfold/internal/mountfs"
+	"github.com/samekind/codexfold/internal/nsroots"
 	"github.com/samekind/codexfold/internal/vfs"
 )
 
@@ -81,7 +81,7 @@ func manifestRoute(home, mount, store, sessionID string) (string, bool) {
 
 // routeFromRolloutPath finds the route in a rollout path recorded under any
 // Codex home, mount alias or native root: everything from the last
-// "/sessions/" or "/archived_sessions/" component on. It does not depend on
+// served directory on. It does not depend on
 // where this daemon's mount happens to be.
 func routeFromRolloutPath(rolloutPath string) string {
 	slashed := filepath.ToSlash(filepath.Clean(rolloutPath))
@@ -89,7 +89,8 @@ func routeFromRolloutPath(rolloutPath string) string {
 	// split point is a guess, and a wrong route is worse than none (the
 	// session is then left unresolved for an operator).
 	found, at := 0, -1
-	for _, marker := range []string{"/sessions/", "/archived_sessions/"} {
+	for _, root := range nsroots.Names() {
+		marker := "/" + root + "/"
 		for offset := 0; ; {
 			index := strings.Index(slashed[offset:], marker)
 			if index < 0 {
@@ -561,12 +562,9 @@ func reportRouteBackfill(writer io.Writer, plan routeBackfillPlan) {
 	}
 }
 
-// safeManagedRoute accepts only clean .jsonl routes inside the two namespaces.
+// safeManagedRoute accepts only clean routes inside the served directories.
 func safeManagedRoute(route string) bool {
-	if route == "" || path.Clean(route) != route || !strings.HasSuffix(route, ".jsonl") {
-		return false
-	}
-	return strings.HasPrefix(route, "/sessions/") || strings.HasPrefix(route, "/archived_sessions/")
+	return nsroots.Contains(route)
 }
 
 // nativeFileMatches reports whether path holds exactly expected's bytes.

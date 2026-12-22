@@ -965,41 +965,6 @@ func TestFSMigrateAcceptsAnActiveSessionForCanonicalRouting(t *testing.T) {
 	}
 }
 
-func TestFSMigrateRejectsInvalidNativeRolloutBeforeCreatingManagedState(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		data []byte
-		want string
-	}{
-		{name: "invalid UTF-8", data: []byte{'{', '"', 'x', '"', ':', '"', 0xff, '"', '}', '\n'}, want: "not valid UTF-8"},
-		{name: "invalid JSON", data: []byte("not-json\n"), want: "not valid JSON"},
-		{name: "missing final newline", data: []byte("{\"record\":0}"), want: "missing its final newline"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			home, storeDir, nativePath := fsFixture(t, true)
-			if err := os.WriteFile(nativePath, test.data, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			root := NewRootCommand()
-			root.SetOut(&bytes.Buffer{})
-			root.SetErr(&bytes.Buffer{})
-			root.SetArgs([]string{"fs", "migrate", "session", "--codex-home", home, "--store", storeDir, "--mount", filepath.Join(home, "mount")})
-			err := root.Execute()
-			if err == nil || !strings.Contains(err.Error(), test.want) {
-				t.Fatalf("migrate error = %v, want %q", err, test.want)
-			}
-			sessions, loadErr := codex.LoadSessions(home)
-			if loadErr != nil || len(sessions) != 1 || filepath.Clean(sessions[0].RolloutPath) != filepath.Clean(nativePath) {
-				t.Fatalf("invalid migration changed route: sessions=%#v err=%v", sessions, loadErr)
-			}
-			states, stateErr := vfs.DiscoverSessionStates(storeDir)
-			if stateErr != nil || len(states) != 0 {
-				t.Fatalf("invalid migration created managed state: states=%#v err=%v", states, stateErr)
-			}
-		})
-	}
-}
-
 func TestFSEnrollmentPlanRequiresTwoStableObservationsAndCanaryGate(t *testing.T) {
 	home, storeDir, nativeRoot, nativePath := nativeEnrollmentFixture(t, true)
 	allowEnrollmentWriterProbe(t)

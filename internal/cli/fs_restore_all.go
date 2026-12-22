@@ -371,7 +371,7 @@ func newFSNamespaceResolveCommand() *cobra.Command {
 	}
 	command.Flags().StringVar(&codexHome, "codex-home", "", "Codex home directory; defaults to CODEX_HOME or ~/.codex")
 	command.Flags().StringVar(&storeDir, "store", "", "Fold store directory; defaults to <codex-home>/fold-store")
-	command.Flags().StringVar(&route, "route", "", "Route under /sessions/ or /archived_sessions/ to publish the session at")
+	command.Flags().StringVar(&route, "route", "", "Route, such as /sessions/2026/01/02/file.jsonl, to publish the session at")
 	command.Flags().DurationVar(&timeout, "timeout", 30*time.Second, "How long to wait for the daemon")
 	_ = command.MarkFlagRequired("route")
 	return command

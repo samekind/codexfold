@@ -20,6 +20,7 @@ import (
 
 	"github.com/samekind/codexfold/internal/fskitproto"
 	"github.com/samekind/codexfold/internal/nativezst"
+	"github.com/samekind/codexfold/internal/nsroots"
 	"github.com/samekind/codexfold/internal/storage"
 	"github.com/samekind/codexfold/internal/vfs"
 )
@@ -202,6 +203,7 @@ type Filesystem struct {
 	foldPaused                     func() bool
 	preparedDiscard                func(string) error
 	nativeZst                      *nativezst.Source
+	nativeZstRestoreMu             sync.Mutex
 }
 
 func New() *Filesystem {
@@ -221,12 +223,8 @@ func NewCanonical() *Filesystem {
 	filesystem := &Filesystem{
 		sessions: make(map[string]*vfs.Session), owners: make(map[string]*sessionOwner), paths: make(map[string]string),
 		retained: make(map[string]string), nativeFirst: make(map[string]struct{}),
-		directories: map[string]struct{}{`/`: {}, `/sessions`: {}, `/archived_sessions`: {}},
-		directoryStates: map[string]directoryState{
-			`/`:                  {generation: 1, changedAt: now},
-			`/sessions`:          {generation: 1, changedAt: now},
-			`/archived_sessions`: {generation: 1, changedAt: now},
-		},
+		directories:                    map[string]struct{}{`/`: {}},
+		directoryStates:                map[string]directoryState{`/`: {generation: 1, changedAt: now}},
 		handles:                        make(map[uint64]*fileHandle),
 		nativeNamespaceRefreshInFlight: make(map[string]uint32),
 		nativeInternalMutations:        make(map[string]time.Time),
@@ -236,6 +234,10 @@ func NewCanonical() *Filesystem {
 		next:                           1, canonical: true,
 	}
 	filesystem.namespaceVersion.Store(1)
+	for _, root := range nsroots.Names() {
+		filesystem.directories["/"+root] = struct{}{}
+		filesystem.directoryStates["/"+root] = directoryState{generation: 1, changedAt: now}
+	}
 	filesystem.lastIO.Store(time.Now().UnixNano())
 	return filesystem
 }
@@ -1545,12 +1547,14 @@ func (f *Filesystem) Truncate(handleID uint64, size int64) syscall.Errno {
 }
 
 func (f *Filesystem) TruncatePath(name string, size int64) syscall.Errno {
+	f.renameMu.RLock()
+	defer f.renameMu.RUnlock()
 	session, owner, errno := f.acquireSessionForPath(name)
 	if errno != 0 {
 		if f.canonical {
 			if nativePath, ok := f.nativePath(cleanPath(name)); ok {
-				if _, folded, _ := nativezst.ReadMarker(nativePath); folded {
-					return syscall.EPERM
+				if err := f.restoreFoldedNative(nativePath); err != nil {
+					return errnoFor(err)
 				}
 				f.markNativeInternalMutation(nativePath)
 				return errnoFor(os.Truncate(nativePath, size))
@@ -1732,7 +1736,7 @@ func (f *Filesystem) Rename(oldName string, newName string) syscall.Errno {
 		return syscall.EPERM
 	}
 	oldPath, newPath := cleanPath(oldName), cleanPath(newName)
-	openUnlinkRename := canonicalSessionPath(oldPath) && fskitOpenUnlinkPath(newPath) && path.Dir(oldPath) == path.Dir(newPath)
+	openUnlinkRename := fskitOpenUnlinkPath(newPath) && path.Dir(oldPath) == path.Dir(newPath)
 	if !namespaceFilePath(oldPath) || !namespaceFilePath(newPath) ||
 		(fskitOpenUnlinkPath(newPath) && !openUnlinkRename) {
 		return syscall.EPERM
@@ -1954,7 +1958,7 @@ func (f *Filesystem) Rmdir(name string) syscall.Errno {
 		return syscall.EPERM
 	}
 	cleaned := cleanPath(name)
-	if cleaned == "/" || cleaned == "/sessions" || cleaned == "/archived_sessions" || !canonicalNamespacePath(cleaned) {
+	if !nsroots.Contains(cleaned) {
 		return syscall.EPERM
 	}
 	f.mu.RLock()
@@ -2194,25 +2198,17 @@ func safeSessionID(sessionID string) bool {
 	return sessionID != "" && !strings.ContainsAny(sessionID, "/\\\x00")
 }
 
-func canonicalSessionPath(name string) bool {
-	if name == "" || !strings.HasSuffix(name, ".jsonl") {
-		return false
-	}
-	return strings.HasPrefix(name, "/sessions/") || strings.HasPrefix(name, "/archived_sessions/")
-}
-
 func fskitOpenUnlinkPath(name string) bool {
 	base := path.Base(name)
 	return canonicalNamespacePath(name) && strings.HasPrefix(base, ".nfs.") && len(base) > len(".nfs.")
 }
 
 func canonicalNamespacePath(name string) bool {
-	return name == "/" || name == "/sessions" || name == "/archived_sessions" ||
-		strings.HasPrefix(name, "/sessions/") || strings.HasPrefix(name, "/archived_sessions/")
+	return name == "/" || nsroots.Is(name) || nsroots.Contains(name)
 }
 
 func moveAppleDoubleSidecar(root string, oldPath string, newPath string) error {
-	if root == "" || oldPath == "" || newPath == "" || !canonicalSessionPath(oldPath) || !canonicalSessionPath(newPath) {
+	if root == "" || oldPath == "" || newPath == "" || !namespaceFilePath(oldPath) || !namespaceFilePath(newPath) {
 		return nil
 	}
 	oldSidecar := filepath.Join(nativePathFromRoot(root, path.Dir(oldPath)), "._"+path.Base(oldPath))
@@ -2384,7 +2380,7 @@ func (f *Filesystem) registerRetainedPathLocked(sessionID string, session *vfs.S
 		return
 	}
 	retained := cleanPath(filepath.ToSlash(relative))
-	if canonicalSessionPath(retained) {
+	if namespaceFilePath(retained) {
 		f.retained[retained] = sessionID
 	}
 }

@@ -17,7 +17,6 @@ import (
 	"github.com/samekind/codexfold/internal/fold"
 	"github.com/samekind/codexfold/internal/mountfs"
 	"github.com/samekind/codexfold/internal/pack"
-	"github.com/samekind/codexfold/internal/vfs"
 )
 
 // nativeEnrollmentFixture is fsFixture with the rollout moved where enrollment
@@ -297,34 +296,6 @@ func TestEnrollmentDaemonRejectsAFileThatChangedAfterItWasObserved(t *testing.T)
 	}
 	if _, err := os.Stat(filepath.Join(store, "fs", "sessions", id)); !os.IsNotExist(err) {
 		t.Fatalf("a rejected enrollment left managed state: %v", err)
-	}
-}
-
-func TestEnrollmentDaemonRejectsAnInvalidRolloutAndLeavesItUntouched(t *testing.T) {
-	invalid := []byte{'{', '"', 'x', '"', ':', '"', 0xff, '"', '}', '\n'}
-	filesystem, home, store, route, nativePath := daemonEnrollmentFixture(t, invalid)
-	runEnrollmentCommand = func(context.Context, []string) error {
-		t.Fatal("an invalid rollout reached the fold child")
-		return nil
-	}
-	id := writeEnrollmentRequestForTest(t, store, route, nativePath)
-
-	if err := processEnrollmentRequests(context.Background(), filesystem, home, store); err != nil {
-		t.Fatal(err)
-	}
-	result := readEnrollmentResultForTest(t, store, id)
-	if result.Committed || !strings.Contains(result.Error, "not valid UTF-8") {
-		t.Fatalf("invalid rollout result = %+v", result)
-	}
-	if data, err := os.ReadFile(nativePath); err != nil || !bytes.Equal(data, invalid) {
-		t.Fatalf("invalid native rollout changed: bytes=%d err=%v", len(data), err)
-	}
-	if _, named := filesystem.ManagedNamespaceSnapshot().Routes[id]; named {
-		t.Fatal("an invalid rollout left a namespace entry")
-	}
-	states, err := vfs.DiscoverSessionStates(store)
-	if err != nil || len(states) != 0 {
-		t.Fatalf("invalid enrollment created managed state: states=%#v err=%v", states, err)
 	}
 }
 

@@ -224,9 +224,6 @@ func processEnrollmentRequests(ctx context.Context, filesystem *mountfs.Filesyst
 // (native retirement removes it later, as for every enrollment), and opens the
 // managed session. It never touches the native file itself.
 func prepareNativeEnrollment(ctx context.Context, home, store, source, id string) (*vfs.Session, io.Closer, error) {
-	if _, err := mountfs.ValidateNativeRollout(ctx, source); err != nil {
-		return nil, nil, fmt.Errorf("native rollout is not eligible for transparent routing: %w", err)
-	}
 	if err := runEnrollmentCommand(ctx, []string{"fold", id, "--path", source, "--codex-home", home, "--store", store, "--apply"}); err != nil {
 		return nil, nil, err
 	}
