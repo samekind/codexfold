@@ -1,5 +1,8 @@
 # CodexFold
 
+> [!IMPORTANT]
+> CodexFold has moved to **[github.com/jstar0/codexfold](https://github.com/jstar0/codexfold)**. This repository is archived: new versions, issues and pull requests are there.
+
 [![CI](https://github.com/samekind/codexfold/actions/workflows/ci.yml/badge.svg)](https://github.com/samekind/codexfold/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/samekind/codexfold?include_prereleases)](https://github.com/samekind/codexfold/releases)
 [![License](https://img.shields.io/github/license/samekind/codexfold)](LICENSE)

@@ -1,5 +1,8 @@
 # CodexFold
 
+> [!IMPORTANT]
+> CodexFold 已搬到 **[github.com/jstar0/codexfold](https://github.com/jstar0/codexfold)**。这个仓库已归档，新版本、问题和代码提交都在那边。
+
 [English](README.md) · 简体中文
 
 Codex 会把每段会话完整记成日志。同样的指令、同样的文件、同样的工具输出，会在一份又一份日志里反复出现。CodexFold 让重复的内容只占一份空间，Codex 仍然在原来的路径上读到每一个文件，一个字节都不差。
