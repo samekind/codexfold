@@ -1464,11 +1464,10 @@ func newFSServeCommand() *cobra.Command {
 				mountErr = mountfs.ServeNativeFSKit(ctx, filesystem, mountfs.NativeFSKitServerOptions{
 					SocketPath: nativeFSKitSocket, ResourcePath: nativeFSKitResource,
 					StatusPath: service.FSKitStatusPath(nativeFSKitResource, "daemon"), MountPoint: mount,
-					Recorder:                   operationRecorder,
-					StallDiagnosticPath:        filepath.Join(store, "service", "logs", "blocked-io.txt"),
-					Activity:                   activityCounter,
-					PrewarmSharedMemoryWindows: 4,
-					OnReady:                    startEnrollment,
+					Recorder:            operationRecorder,
+					StallDiagnosticPath: filepath.Join(store, "service", "logs", "blocked-io.txt"),
+					Activity:            activityCounter,
+					OnReady:             startEnrollment,
 				})
 			} else {
 				stopStatus := startPlatformDaemonStatus(ctx, store, mount, activityCounter, command.ErrOrStderr())
@@ -3677,7 +3676,9 @@ func fsDoctor(ctx context.Context, home string, store string, mount string, defi
 	checks = append(checks, stateCheck(fsctl.ComponentDelta), stateCheck(fsctl.ComponentBacking))
 	checks = append(checks,
 		fsctl.Check{Component: fsctl.ComponentRoute, Run: func(context.Context) error {
-			sessions, err := codex.LoadSessions(home)
+			// Only CodexFold's own files count: a client may keep records of
+			// files it deleted, and that says nothing about the store.
+			sessions, err := managedRouteLoader(mount, store)(home)
 			if err != nil {
 				return err
 			}

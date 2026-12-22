@@ -27,17 +27,12 @@ type nativeSharedReadWindow struct {
 }
 
 var createNativeSharedReadObject = newNativePOSIXSharedMemory
-var createNativeSharedFileObject = newNativeRegularFile
 
 func nativeFileStreamingAvailable() bool {
 	return true
 }
 
 func nativeSharedReadFDAvailable() bool {
-	return true
-}
-
-func nativeSharedFileWindowAvailable() bool {
 	return true
 }
 
@@ -94,14 +89,6 @@ func sendNativeReadFD(connection net.Conn, file *os.File) error {
 
 func sendSharedReadFD(connection net.Conn, file *os.File) error {
 	return sendReadFD(connection, file, fskitproto.SharedReadFDMarker)
-}
-
-func sendSharedWindowFD(connection net.Conn, file *os.File) error {
-	return sendReadFD(connection, file, fskitproto.SharedWindowFDMarker)
-}
-
-func sendSharedFileWindowFD(connection net.Conn, file *os.File) error {
-	return sendReadFD(connection, file, fskitproto.SharedFileWindowFDMarker)
 }
 
 func sendReadFD(connection net.Conn, file *os.File, markerByte byte) error {
@@ -172,21 +159,10 @@ func prepareNativeSharedReadFD(length int, populate func([]byte) (int, error)) (
 }
 
 func newNativeSharedReadWindow(length int) (*nativeSharedReadWindow, error) {
-	return newNativeSharedReadWindowWith(length, createNativeSharedReadObject)
-}
-
-func newNativeSharedFileWindow(length int) (*nativeSharedReadWindow, error) {
-	return newNativeSharedReadWindowWith(length, createNativeSharedFileObject)
-}
-
-func newNativeSharedReadWindowWith(length int, create func() (nativeSharedReadObject, error)) (*nativeSharedReadWindow, error) {
 	if length <= 0 {
 		return nil, errors.New("invalid shared read window size")
 	}
-	if create == nil {
-		return nil, errors.New("shared read object creator is nil")
-	}
-	object, err := create()
+	object, err := createNativeSharedReadObject()
 	if err != nil {
 		return nil, fmt.Errorf("create shared read object: %w", err)
 	}
@@ -209,23 +185,6 @@ func newNativeSharedReadWindowWith(length int, create func() (nativeSharedReadOb
 		return nil, errors.Join(fmt.Errorf("map shared read file: %w", err), file.Close())
 	}
 	return &nativeSharedReadWindow{file: file, mapping: mapping, capacity: length}, nil
-}
-
-func newNativeRegularFile() (nativeSharedReadObject, error) {
-	file, err := os.CreateTemp("", ".codexfold-shared-window-*")
-	if err != nil {
-		return nativeSharedReadObject{}, err
-	}
-	if err := file.Chmod(0o600); err != nil {
-		return nativeSharedReadObject{}, errors.Join(err, file.Close(), os.Remove(file.Name()))
-	}
-	path := file.Name()
-	return nativeSharedReadObject{
-		file: file,
-		unlink: func() error {
-			return os.Remove(path)
-		},
-	}, nil
 }
 
 func (w *nativeSharedReadWindow) Close() error {

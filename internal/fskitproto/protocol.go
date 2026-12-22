@@ -14,20 +14,16 @@ const (
 	DefaultMaxPayload        = 32 << 20
 	// OpenFlagSnapshot is sent by extensions up to build 118 and ignored: every
 	// write is positional now.
-	OpenFlagSnapshot            uint32 = 1 << 31
-	CapabilityNativeReadFD      uint32 = 1 << 0
-	CapabilitySharedReadFD      uint32 = 1 << 1
-	CapabilitySharedWindow      uint32 = 1 << 2
-	CapabilitySharedFileWindow  uint32 = 1 << 3
+	OpenFlagSnapshot       uint32 = 1 << 31
+	CapabilityNativeReadFD uint32 = 1 << 0
+	CapabilitySharedReadFD uint32 = 1 << 1
+	// Bits 2 and 3 of the capabilities and flags were shared windows. Extensions
+	// up to build 118 still ask for them and work without.
 	CapabilityContentGeneration uint32 = 1 << 4
 	FlagNativeReadFD            uint32 = 1 << 0
 	FlagSharedReadFD            uint32 = 1 << 1
-	FlagSharedWindow            uint32 = 1 << 2
-	FlagSharedFileWindow        uint32 = 1 << 3
 	NativeReadFDMarker                 = byte(0x46)
 	SharedReadFDMarker                 = byte(0x53)
-	SharedWindowFDMarker               = byte(0x57)
-	SharedFileWindowFDMarker           = byte(0x52)
 )
 
 var (

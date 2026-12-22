@@ -153,23 +153,13 @@ func TestTransferCapabilitiesAndFlagsRemainDistinct(t *testing.T) {
 	values := []uint32{
 		CapabilityNativeReadFD,
 		CapabilitySharedReadFD,
-		CapabilitySharedWindow,
-		CapabilitySharedFileWindow,
 		CapabilityContentGeneration,
 		FlagNativeReadFD,
 		FlagSharedReadFD,
-		FlagSharedWindow,
-		FlagSharedFileWindow,
 	}
 	for index, value := range values {
 		if value == 0 || value&(value-1) != 0 {
 			t.Fatalf("transfer value %d = %#x, want one bit", index, value)
 		}
-	}
-	if CapabilitySharedFileWindow == CapabilitySharedWindow {
-		t.Fatal("shared-file and POSIX shared-memory capabilities overlap")
-	}
-	if FlagSharedFileWindow == FlagSharedWindow {
-		t.Fatal("shared-file and POSIX shared-memory flags overlap")
 	}
 }

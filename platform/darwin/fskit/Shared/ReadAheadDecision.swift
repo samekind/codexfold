@@ -30,3 +30,22 @@ enum CodexFoldReadAheadDecision {
         return blockOffset == previousBlockOffset + blockSize
     }
 }
+
+/// Tells a reader working through a file from one that wants a piece of it.
+///
+/// The first read, and any read far from the previous one, is served as asked.
+/// Once a read lands next to the previous one, whole blocks pay off.
+struct CodexFoldScanDetector {
+    /// The kernel issues neighbouring reads in parallel, so they can arrive a
+    /// few requests out of order.
+    static let tolerance: Int64 = 4 * 1024 * 1024
+
+    private var previousEnd: Int64?
+
+    mutating func continues(offset: Int64, length: Int) -> Bool {
+        let previous = previousEnd
+        previousEnd = offset > Int64.max - Int64(length) ? Int64.max : offset + Int64(length)
+        guard let previous else { return false }
+        return abs(offset - previous) <= Self.tolerance
+    }
+}

@@ -18,8 +18,8 @@ struct CodexFoldFSKitModule: UnaryFileSystemExtension {
 }
 
 /// The extension starts with launchd's 256-descriptor soft limit. An open
-/// file can hold a daemon socket, a native or shared-window descriptor and
-/// up to nine prefetch channels with their own sockets, so a burst of
+/// file can hold a daemon socket, a native descriptor and up to nine
+/// prefetch channels with their own sockets, so a burst of
 /// concurrent readers exhausted the limit and every mount read failed with
 /// EMFILE. Raise the soft limit within the hard limit once at start.
 enum CodexFoldDescriptorLimit {
@@ -174,7 +174,6 @@ private final class CodexFoldPrefetchChannel {
     let handle: UInt64
     let generation: UInt64
     let clientEpoch: UInt64
-    let sharedReadWindow: WireSharedReadWindow?
     private(set) var nativeReadFD: Int32?
     private var closed = false
 
@@ -184,7 +183,6 @@ private final class CodexFoldPrefetchChannel {
         self.generation = generation
         self.clientEpoch = binding.clientEpoch
         self.nativeReadFD = binding.opened.nativeReadFD
-        self.sharedReadWindow = binding.opened.sharedReadWindow
     }
 
     func close(client: DaemonClient) {
@@ -231,12 +229,12 @@ private final class CodexFoldIO {
     private var prefetchGroups: [Int64: DispatchGroup] = [:]
     private var prefetchFrontier: Int64 = 0
     private var sequentialHintBlockOffset: Int64?
+    private var scan = CodexFoldScanDetector()
     private var cachePruneOffset: Int64 = 0
     private var cacheGeneration: UInt64 = 1
     private var fileSize: Int64
     private var closed = false
     private var nativeReadFD: Int32?
-    private let sharedReadWindow: WireSharedReadWindow?
     private var idlePrefetchChannels: [CodexFoldPrefetchChannel] = []
     private var prefetchChannelCount = 0
     private var prefetchPoolGeneration: UInt64 = 1
@@ -254,8 +252,7 @@ private final class CodexFoldIO {
         writable: Bool,
         clientEpoch: UInt64,
         size: UInt64,
-        nativeReadFD: Int32? = nil,
-        sharedReadWindow: WireSharedReadWindow? = nil
+        nativeReadFD: Int32? = nil
     ) {
         self.client = client
         self.connection = connection
@@ -281,13 +278,9 @@ private final class CodexFoldIO {
                 Darwin.close(nativeReadFD)
             }
             self.nativeReadFD = nil
-            self.sharedReadWindow = nil
         } else {
             self.nativeReadFD = nativeReadFD
-            self.sharedReadWindow = sharedReadWindow
         }
-        primePrefetchChannelsIfBeneficial()
-        primeReadAheadIfBeneficial()
     }
 
     func read(
@@ -334,7 +327,7 @@ private final class CodexFoldIO {
             }
             guard !isClosed() else { throw POSIXError(.EBADF) }
 
-            if readAheadLength(offset: fetchOffset) > 0 {
+            if readsContinueScan(offset: offset, length: length), readAheadLength(offset: fetchOffset) > 0 {
                 let generation = currentCacheGeneration()
                 schedulePrefetchBlock(offset: fetchOffset, generation: generation)
                 waitForPrefetch(offset: fetchOffset)
@@ -348,13 +341,19 @@ private final class CodexFoldIO {
             handle: handle,
             offset: offset,
             length: length,
-            connection: connection,
-            sharedWindow: sharedReadWindow
+            connection: connection
         )
         return buffer.withUnsafeMutableBytes { destination in
             _ = data.copyBytes(to: destination.bindMemory(to: UInt8.self))
             return data.count
         }
+    }
+
+    /// A block is 12 MiB, so a reader that wants one page must not wait for it.
+    private func readsContinueScan(offset: Int64, length: Int) -> Bool {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return scan.continues(offset: offset, length: length)
     }
 
     func invalidateReadCache() {
@@ -421,6 +420,7 @@ private final class CodexFoldIO {
         prefetchGroups.removeAll(keepingCapacity: false)
         prefetchFrontier = 0
         sequentialHintBlockOffset = nil
+        scan = CodexFoldScanDetector()
         cachePruneOffset = 0
     }
 
@@ -471,44 +471,6 @@ private final class CodexFoldIO {
             return nil
         }
         return channel
-    }
-
-    private func primePrefetchChannelsIfBeneficial() {
-        guard shouldPrimeReadAhead else {
-            return
-        }
-
-        var channels: [CodexFoldPrefetchChannel] = []
-        channels.reserveCapacity(maxCachedBlocks)
-        for _ in 0..<maxCachedBlocks {
-            do {
-                guard let channel = try checkoutPrefetchChannel() else { break }
-                channels.append(channel)
-            } catch {
-                break
-            }
-        }
-        for channel in channels {
-            returnPrefetchChannel(channel, healthy: true)
-        }
-    }
-
-    private func primeReadAheadIfBeneficial() {
-        guard shouldPrimeReadAhead else {
-            return
-        }
-        let generation = currentCacheGeneration()
-        let blockSize = Int64(readAheadBytes)
-        for index in 0..<scheduledPrefetchCount {
-            schedulePrefetchBlock(offset: Int64(index) * blockSize, generation: generation)
-        }
-    }
-
-    private var shouldPrimeReadAhead: Bool {
-        !writable &&
-            nativeReadFD == nil &&
-            sharedReadWindow != nil &&
-            fileSize >= Int64(readAheadBytes * maxCachedBlocks)
     }
 
     private func returnPrefetchChannel(_ channel: CodexFoldPrefetchChannel, healthy: Bool) {
@@ -903,27 +865,6 @@ private final class CodexFoldIO {
                 block = CodexFoldCachedReadBlock(
                     data: try Self.readNativeDescriptor(nativeReadFD, offset: offset, length: fetchLength)
                 )
-            } else if let sharedWindow = checkedOut.sharedReadWindow {
-                let result = try client.readBorrowingSharedWindow(
-                    handle: checkedOut.handle,
-                    offset: offset,
-                    length: fetchLength,
-                    connection: checkedOut.connection,
-                    sharedWindow: sharedWindow
-                )
-                switch result {
-                case .copied(let data):
-                    block = CodexFoldCachedReadBlock(data: data)
-                case .sharedWindow(let count):
-                    block = try CodexFoldCachedReadBlock(
-                        sharedWindow: sharedWindow,
-                        count: count,
-                        release: { [weak self, checkedOut] in
-                            self?.returnPrefetchChannel(checkedOut, healthy: true)
-                        }
-                    )
-                    channel = nil
-                }
             } else {
                 block = CodexFoldCachedReadBlock(
                     data: try client.read(
@@ -1759,8 +1700,7 @@ private final class CodexFoldVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWr
             writable: writable,
             clientEpoch: binding.clientEpoch,
             size: item.entry.size,
-            nativeReadFD: binding.opened.nativeReadFD,
-            sharedReadWindow: binding.opened.sharedReadWindow
+            nativeReadFD: binding.opened.nativeReadFD
         )
         let installed = item.installIO(io, requiresWritable: writable)
         closeIO(installed.discarded)

@@ -6,16 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"sort"
+	"sync"
 
 	"github.com/samekind/codexfold/internal/fold"
 )
 
-// View serves a manifest's bytes. It keeps only what reading needs, 48
-// bytes a part (a part's raw size is the difference of its end offsets): every managed session holds one, and keeping the decoded
-// manifest instead (its part kinds, JSON paths, hex digest strings and the
-// slack of slices grown while decoding) took about 360 MB for 2.5 million
-// parts on one machine.
+// View serves a manifest's bytes. It keeps only what reading needs, 48 bytes
+// a part (a part's raw size is the difference of its end offsets): every
+// managed session holds one, and keeping the decoded manifest instead (its
+// part kinds, JSON paths, hex digest strings and the slack of slices grown
+// while decoding) took about 360 MB for 2.5 million parts on one machine.
 type View struct {
 	size   int64
 	parts  []viewPart
@@ -76,7 +78,57 @@ func NewView(manifest fold.Manifest, reader ObjectReader) (*View, error) {
 
 func (v *View) Size() int64 { return v.size }
 
+const (
+	parallelReadBytes   = 128 << 10
+	parallelReadWorkers = 8
+)
+
+// ReadAt fills destination from offset. A large read decodes its parts on
+// several cores: clients ask for a whole megabyte when they open a file, which
+// is about ninety separately compressed parts.
 func (v *View) ReadAt(ctx context.Context, destination []byte, offset int64) (int, error) {
+	if offset < 0 || offset >= v.Size() || len(destination) < 2*parallelReadBytes {
+		return v.readSerial(ctx, destination, offset)
+	}
+	length := min(int64(len(destination)), v.Size()-offset)
+	workers := min(length/parallelReadBytes, parallelReadWorkers, int64(runtime.GOMAXPROCS(0)))
+	// Each piece ends where a part does and never inside a run of equal parts,
+	// so nothing is decoded twice.
+	bounds := []int64{offset}
+	for index := int64(1); index < workers; index++ {
+		target := offset + length*index/workers
+		part := sort.Search(len(v.ends), func(part int) bool { return v.ends[part] >= target })
+		end := v.ends[part]
+		if end > bounds[len(bounds)-1] && end < offset+length && v.parts[part].digest != v.parts[part+1].digest {
+			bounds = append(bounds, end)
+		}
+	}
+	bounds = append(bounds, offset+length)
+	counts, failures := make([]int, len(bounds)-1), make([]error, len(bounds)-1)
+	read := func(index int) {
+		start, end := bounds[index], bounds[index+1]
+		counts[index], failures[index] = v.readSerial(ctx, destination[start-offset:end-offset], start)
+	}
+	var group sync.WaitGroup
+	for index := 1; index < len(counts); index++ {
+		group.Go(func() { read(index) })
+	}
+	read(0)
+	group.Wait()
+	written := 0
+	for index, count := range counts {
+		written += count
+		if int64(count) != bounds[index+1]-bounds[index] {
+			return written, failures[index]
+		}
+	}
+	if written < len(destination) {
+		return written, io.EOF
+	}
+	return written, nil
+}
+
+func (v *View) readSerial(ctx context.Context, destination []byte, offset int64) (int, error) {
 	if offset < 0 {
 		return 0, errors.New("negative virtual read offset")
 	}

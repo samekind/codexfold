@@ -70,12 +70,9 @@ func acquireLease(directory string, label string) (*Lease, error) {
 		_ = os.Remove(path)
 		return nil, err
 	}
-	if err := file.Sync(); err != nil {
-		_ = unlockLease(file)
-		_ = file.Close()
-		_ = os.Remove(path)
-		return nil, err
-	}
+	// The lock is the lease, and it ends with this process. The file needs no
+	// flush: a full one here cost every open of a folded file several
+	// milliseconds, for a record that means nothing after a crash.
 	return &Lease{file: file, path: path}, nil
 }
 
@@ -84,14 +81,14 @@ func acquireLease(directory string, label string) (*Lease, error) {
 const LeaseFilePrefix = ".lease-"
 
 // RecognizedLeaseContent reports whether content is the payload AcquireLease
-// writes: one decimal process-ID line. A lease leaked by a killed process keeps
-// that payload, so a caller that has already proven the lease is not locked can
+// writes: one decimal process-ID line, or nothing when a power cut kept the file
+// but lost the line. A lease leaked by a killed process keeps that payload, so a caller that has already proven the lease is not locked can
 // treat the file as a known artifact instead of unknown content. Liveness must
 // still come from the lock, never from the recorded process ID, because the
 // system reuses process IDs.
 func RecognizedLeaseContent(content []byte) bool {
 	text := strings.TrimSuffix(string(content), "\n")
-	if text == "" || len(text) > 20 {
+	if len(text) > 20 {
 		return false
 	}
 	for _, character := range text {

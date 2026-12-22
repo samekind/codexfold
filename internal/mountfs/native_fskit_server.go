@@ -28,22 +28,20 @@ import (
 )
 
 type NativeFSKitServerOptions struct {
-	requestHealth              *nativeFSKitRequestHealth
-	SocketPath                 string
-	ResourcePath               string
-	Token                      []byte
-	Generation                 uint64
-	MaxPayload                 uint32
-	BuildSHA256                string
-	StatusPath                 string
-	MountPoint                 string
-	StatusInterval             time.Duration
-	Recorder                   func(string)
-	StallDiagnosticPath        string
-	Activity                   *IOActivityCounter
-	PrewarmSharedMemoryWindows int
-	PrewarmSharedFileWindows   int
-	OnReady                    func()
+	requestHealth       *nativeFSKitRequestHealth
+	SocketPath          string
+	ResourcePath        string
+	Token               []byte
+	Generation          uint64
+	MaxPayload          uint32
+	BuildSHA256         string
+	StatusPath          string
+	MountPoint          string
+	StatusInterval      time.Duration
+	Recorder            func(string)
+	StallDiagnosticPath string
+	Activity            *IOActivityCounter
+	OnReady             func()
 }
 
 type IOActivityTotals struct {
@@ -192,28 +190,24 @@ const (
 	nativeFSKitBufferedReadChunkBytes = 4 << 20
 	nativeFSKitSocketBufferBytes      = 4 << 20
 	nativeFSKitSharedReadMinimumBytes = 4 << 20
-	nativeFSKitSharedWindowBytes      = 16 << 20
-	nativeFSKitMaximumPrewarmWindows  = 4
 )
 
 type nativeFSKitServer struct {
-	filesystem          *Filesystem
-	token               []byte
-	generation          uint64
-	maxPayload          uint32
-	recorder            func(string)
-	stallDiagnostics    *nativeFSKitStallDiagnostics
-	requestHealth       *nativeFSKitRequestHealth
-	activity            *IOActivityCounter
-	health              []byte
-	startedAt           time.Time
-	nodes               nativeFSKitNodes
-	sharedMemoryWindows nativeSharedFileWindowPool
-	sharedFileWindows   nativeSharedFileWindowPool
-	connectionsMu       sync.Mutex
-	connections         map[net.Conn]struct{}
-	draining            bool
-	handlers            sync.WaitGroup
+	filesystem       *Filesystem
+	token            []byte
+	generation       uint64
+	maxPayload       uint32
+	recorder         func(string)
+	stallDiagnostics *nativeFSKitStallDiagnostics
+	requestHealth    *nativeFSKitRequestHealth
+	activity         *IOActivityCounter
+	health           []byte
+	startedAt        time.Time
+	nodes            nativeFSKitNodes
+	connectionsMu    sync.Mutex
+	connections      map[net.Conn]struct{}
+	draining         bool
+	handlers         sync.WaitGroup
 }
 
 // trackConnection registers an accepted connection until shutdown begins. A
@@ -269,13 +263,6 @@ func (s *nativeFSKitServer) waitForConnections(timeout time.Duration) {
 	}
 }
 
-type nativeSharedFileWindowPool struct {
-	mu          sync.Mutex
-	windows     []*nativeSharedReadWindow
-	limit       int
-	windowBytes int
-}
-
 type nativeFSKitNodes struct {
 	mu      sync.Mutex
 	version uint64
@@ -297,12 +284,10 @@ type nativeFSKitConnection struct {
 }
 
 type nativeFSKitHandle struct {
-	coreHandle       uint64
-	path             string
-	flags            int
-	health           bool
-	sharedWindow     *nativeSharedReadWindow
-	sharedWindowFlag uint32
+	coreHandle uint64
+	path       string
+	flags      int
+	health     bool
 }
 
 func ServeNativeFSKit(ctx context.Context, filesystem *Filesystem, options NativeFSKitServerOptions) (returnErr error) {
@@ -335,12 +320,6 @@ func ServeNativeFSKit(ctx context.Context, filesystem *Filesystem, options Nativ
 	}
 	if options.MaxPayload == 0 {
 		options.MaxPayload = fskitproto.DefaultMaxPayload
-	}
-	if options.PrewarmSharedMemoryWindows < 0 || options.PrewarmSharedMemoryWindows > nativeFSKitMaximumPrewarmWindows {
-		return fmt.Errorf("FSKit shared-memory window prewarm count must be between 0 and %d", nativeFSKitMaximumPrewarmWindows)
-	}
-	if options.PrewarmSharedFileWindows < 0 || options.PrewarmSharedFileWindows > nativeFSKitMaximumPrewarmWindows {
-		return fmt.Errorf("FSKit shared-file window prewarm count must be between 0 and %d", nativeFSKitMaximumPrewarmWindows)
 	}
 	if len(options.Token) == 0 {
 		options.Token = make([]byte, 32)
@@ -452,18 +431,6 @@ func ServeNativeFSKit(ctx context.Context, filesystem *Filesystem, options Nativ
 			byID:    map[uint64]string{2: "reserved:root", 3: "reserved:health"},
 		},
 	}
-	windowBytes := min(nativeFSKitSharedWindowBytes, int(options.MaxPayload)-4)
-	if err := server.prewarmSharedMemoryWindows(options.PrewarmSharedMemoryWindows, windowBytes); err != nil {
-		server.record(fmt.Sprintf("io=shared_window_prewarm_error error=%q", err.Error()))
-	}
-	if err := server.prewarmSharedFileWindows(options.PrewarmSharedFileWindows, windowBytes); err != nil {
-		server.record(fmt.Sprintf("io=shared_file_window_prewarm_error error=%q", err.Error()))
-	}
-	defer func() {
-		if err := errors.Join(server.closePrewarmedSharedMemoryWindows(), server.closePrewarmedSharedFileWindows()); err != nil {
-			server.record(fmt.Sprintf("io=shared_file_window_pool_close_error error=%q", err.Error()))
-		}
-	}()
 	descriptor, err := fskitproto.EncodeDescriptor(fskitproto.Descriptor{
 		Generation: options.Generation,
 		SocketPath: options.SocketPath,
@@ -659,7 +626,7 @@ func (c *nativeFSKitConnection) serve() {
 			}
 		}
 		if response.Status == 0 && request.Op == fskitproto.OpOpen && authenticated {
-			handled, responseWritten, transferErr := c.writeOpenResponseWithOptimizedFD(response)
+			handled, responseWritten, transferErr := c.writeOpenResponseWithNativeFD(response)
 			if transferErr != nil {
 				if responseWritten {
 					return
@@ -732,23 +699,6 @@ func (c *nativeFSKitConnection) streamRead(request fskitproto.Frame) (handled bo
 		delivered = n
 	}
 	if !handled {
-		if handleState.sharedWindow != nil && handleState.sharedWindowFlag != 0 && length <= handleState.sharedWindow.capacity {
-			windowHandled, windowWritten, windowBytes, windowErr := c.streamSharedReadWindow(
-				response,
-				handleState,
-				offset,
-				length,
-			)
-			if windowHandled {
-				delivered = windowBytes
-				transport := "shared_window"
-				if handleState.sharedWindowFlag == fskitproto.FlagSharedFileWindow {
-					transport = "shared_file_window"
-				}
-				c.server.record(fmt.Sprintf("io=read_result handle=%d offset=%d bytes=%d duration_ns=%d transport=%s", handle, offset, windowBytes, time.Since(startedAt).Nanoseconds(), transport))
-				return true, windowWritten, 0, windowErr
-			}
-		}
 		if c.capabilities&fskitproto.CapabilitySharedReadFD != 0 &&
 			nativeSharedReadFDAvailable() && length >= nativeFSKitSharedReadMinimumBytes {
 			sharedHandled, sharedWritten, sharedBytes, sharedErr := c.streamSharedReadFD(
@@ -790,30 +740,6 @@ func (c *nativeFSKitConnection) streamRead(request fskitproto.Frame) (handled bo
 		return true, started, 0, streamErr
 	}
 	return true, started, 0, nil
-}
-
-func (c *nativeFSKitConnection) streamSharedReadWindow(response fskitproto.Frame, handle *nativeFSKitHandle, offset int64, length int) (handled bool, responseWritten bool, n int, err error) {
-	if length < 0 || length > handle.sharedWindow.capacity {
-		return true, false, 0, errors.New("shared window read exceeded negotiated capacity")
-	}
-	n, readErrno := c.server.filesystem.Read(handle.coreHandle, handle.sharedWindow.mapping[:length], offset)
-	if readErrno != 0 {
-		return true, false, n, readErrno
-	}
-	if n < 0 || n > length {
-		return true, false, n, errors.New("shared window returned an invalid byte count")
-	}
-	encoder := fskitproto.NewEncoder(4)
-	encoder.Uint32(uint32(n))
-	if handle.sharedWindowFlag != fskitproto.FlagSharedWindow && handle.sharedWindowFlag != fskitproto.FlagSharedFileWindow {
-		return true, false, n, errors.New("shared window has an invalid transport flag")
-	}
-	response.Flags |= handle.sharedWindowFlag
-	response.Payload = encoder.Data()
-	if err := fskitproto.WriteFrame(c.conn, response, c.server.maxPayload); err != nil {
-		return true, true, n, err
-	}
-	return true, true, n, nil
 }
 
 func (c *nativeFSKitConnection) streamSharedReadFD(response fskitproto.Frame, coreHandle uint64, offset int64, length int) (handled bool, responseWritten bool, n int, err error) {
@@ -917,198 +843,6 @@ func (c *nativeFSKitConnection) writeOpenResponseWithNativeFD(response fskitprot
 		return false, false, nil
 	}
 	return true, started, transferErr
-}
-
-func (c *nativeFSKitConnection) writeOpenResponseWithOptimizedFD(response fskitproto.Frame) (handled bool, responseWritten bool, err error) {
-	handled, responseWritten, err = c.writeOpenResponseWithNativeFD(response)
-	if handled || err != nil {
-		return handled, responseWritten, err
-	}
-	if c.capabilities&(fskitproto.CapabilitySharedWindow|fskitproto.CapabilitySharedFileWindow) == 0 || !nativeSharedReadFDAvailable() {
-		return false, false, nil
-	}
-	decoder := fskitproto.NewDecoder(response.Payload)
-	wireHandle, decodeErr := decoder.Uint64()
-	if decodeErr != nil || decoder.Done() != nil {
-		return false, false, nil
-	}
-	handleState, exists := c.handles[wireHandle]
-	if !exists || handleState.health || handleState.flags&(os.O_WRONLY|os.O_RDWR) != 0 {
-		return false, false, nil
-	}
-	// A shared window makes the extension prime up to nine prefetch channels
-	// on open, each with its own socket and window descriptor. A folded .zst
-	// is read at the encoder's pace anyway, and priming it cost the
-	// extension, capped at 256 descriptors, about fourteen per open file:
-	// a handful of concurrent readers made every mount read fail with EMFILE.
-	if c.server.filesystem.IsFoldedHandle(handleState.coreHandle) {
-		return false, false, nil
-	}
-	windowBytes := min(nativeFSKitSharedWindowBytes, int(c.server.maxPayload)-4)
-	var window *nativeSharedReadWindow
-	var windowFlag uint32
-	if c.capabilities&fskitproto.CapabilitySharedWindow != 0 {
-		sharedWindow, prewarmed, createErr := c.server.acquireSharedMemoryWindow(windowBytes)
-		if createErr != nil {
-			c.server.record(fmt.Sprintf("io=shared_window_fallback error=%q", createErr.Error()))
-		} else {
-			window = sharedWindow
-			windowFlag = fskitproto.FlagSharedWindow
-			if prewarmed {
-				c.server.record("io=shared_window_pool_hit")
-			}
-		}
-	}
-	if window == nil && c.capabilities&fskitproto.CapabilitySharedFileWindow != 0 && nativeSharedFileWindowAvailable() {
-		fileWindow, prewarmed, createErr := c.server.acquireSharedFileWindow(windowBytes)
-		if createErr != nil {
-			c.server.record(fmt.Sprintf("io=shared_file_window_fallback error=%q", createErr.Error()))
-		} else {
-			window = fileWindow
-			windowFlag = fskitproto.FlagSharedFileWindow
-			if prewarmed {
-				c.server.record("io=shared_file_window_pool_hit")
-			}
-		}
-	}
-	if window == nil {
-		return false, false, nil
-	}
-	handleState.sharedWindow = window
-	handleState.sharedWindowFlag = windowFlag
-	encoder := fskitproto.NewEncoder(12)
-	encoder.Uint64(wireHandle)
-	encoder.Uint32(uint32(window.capacity))
-	response.Payload = encoder.Data()
-	response.Flags |= windowFlag
-	if err := fskitproto.WriteFrame(c.conn, response, c.server.maxPayload); err != nil {
-		return true, true, err
-	}
-	var transferErr error
-	if windowFlag == fskitproto.FlagSharedFileWindow {
-		transferErr = sendSharedFileWindowFD(c.conn, window.file)
-	} else {
-		transferErr = sendSharedWindowFD(c.conn, window.file)
-	}
-	if transferErr != nil {
-		return true, true, transferErr
-	}
-	return true, true, nil
-}
-
-func (s *nativeFSKitServer) prewarmSharedFileWindows(count int, length int) error {
-	if count == 0 || !nativeSharedFileWindowAvailable() {
-		return nil
-	}
-	return s.sharedFileWindows.prewarm(count, length, newNativeSharedFileWindow, "shared-file")
-}
-
-func (s *nativeFSKitServer) acquireSharedFileWindow(length int) (*nativeSharedReadWindow, bool, error) {
-	return s.sharedFileWindows.acquire(length, newNativeSharedFileWindow)
-}
-
-func (s *nativeFSKitServer) recycleSharedFileWindow(window *nativeSharedReadWindow) bool {
-	return s.sharedFileWindows.recycle(window)
-}
-
-func (s *nativeFSKitServer) closePrewarmedSharedFileWindows() error {
-	return s.sharedFileWindows.close()
-}
-
-func (s *nativeFSKitServer) prewarmSharedMemoryWindows(count int, length int) error {
-	if count == 0 || !nativeSharedReadFDAvailable() {
-		return nil
-	}
-	return s.sharedMemoryWindows.prewarm(count, length, newNativeSharedReadWindow, "shared-memory")
-}
-
-func (s *nativeFSKitServer) acquireSharedMemoryWindow(length int) (*nativeSharedReadWindow, bool, error) {
-	return s.sharedMemoryWindows.acquire(length, newNativeSharedReadWindow)
-}
-
-func (s *nativeFSKitServer) recycleSharedMemoryWindow(window *nativeSharedReadWindow) bool {
-	return s.sharedMemoryWindows.recycle(window)
-}
-
-func (s *nativeFSKitServer) closePrewarmedSharedMemoryWindows() error {
-	return s.sharedMemoryWindows.close()
-}
-
-type nativeSharedWindowFactory func(int) (*nativeSharedReadWindow, error)
-
-func (p *nativeSharedFileWindowPool) prewarm(count int, length int, create nativeSharedWindowFactory, kind string) error {
-	if length <= 0 || create == nil {
-		return fmt.Errorf("invalid %s window prewarm request", kind)
-	}
-	windows := make([]*nativeSharedReadWindow, 0, count)
-	for index := 0; index < count; index++ {
-		window, err := create(length)
-		if err != nil {
-			var closeErr error
-			for _, created := range windows {
-				closeErr = errors.Join(closeErr, created.Close())
-			}
-			return errors.Join(fmt.Errorf("prewarm %s window %d: %w", kind, index, err), closeErr)
-		}
-		clear(window.mapping)
-		windows = append(windows, window)
-	}
-	p.mu.Lock()
-	p.limit = count
-	p.windowBytes = length
-	p.windows = append(p.windows, windows...)
-	p.mu.Unlock()
-	return nil
-}
-
-func (p *nativeSharedFileWindowPool) acquire(length int, create nativeSharedWindowFactory) (*nativeSharedReadWindow, bool, error) {
-	p.mu.Lock()
-	for index := len(p.windows) - 1; index >= 0; index-- {
-		window := p.windows[index]
-		if window.capacity != length {
-			continue
-		}
-		p.windows = append(p.windows[:index], p.windows[index+1:]...)
-		p.mu.Unlock()
-		return window, true, nil
-	}
-	p.mu.Unlock()
-	window, err := create(length)
-	return window, false, err
-}
-
-func (p *nativeSharedFileWindowPool) recycle(window *nativeSharedReadWindow) bool {
-	if window == nil {
-		return false
-	}
-	p.mu.Lock()
-	recycle := p.limit > 0 &&
-		len(p.windows) < p.limit &&
-		window.capacity == p.windowBytes &&
-		window.file != nil &&
-		window.mapping != nil
-	if recycle {
-		p.windows = append(p.windows, window)
-	}
-	p.mu.Unlock()
-	if !recycle {
-		_ = window.Close()
-	}
-	return recycle
-}
-
-func (p *nativeSharedFileWindowPool) close() error {
-	p.mu.Lock()
-	windows := p.windows
-	p.windows = nil
-	p.limit = 0
-	p.windowBytes = 0
-	p.mu.Unlock()
-	var result error
-	for _, window := range windows {
-		result = errors.Join(result, window.Close())
-	}
-	return result
 }
 
 func (c *nativeFSKitConnection) dispatch(operation fskitproto.Op, payload []byte) ([]byte, int32) {
@@ -1272,7 +1006,6 @@ func (c *nativeFSKitConnection) dispatch(operation fskitproto.Op, payload []byte
 		case fskitproto.OpFlush:
 			errno = c.server.filesystem.Flush(handleState.coreHandle)
 		case fskitproto.OpRelease:
-			c.releaseSharedWindow(handleState)
 			errno = c.server.filesystem.Release(handleState.coreHandle)
 			delete(c.handles, handle)
 		}
@@ -1432,28 +1165,10 @@ func (c *nativeFSKitConnection) dispatch(operation fskitproto.Op, payload []byte
 
 func (c *nativeFSKitConnection) releaseHandles() {
 	for _, handle := range c.handles {
-		c.releaseSharedWindow(handle)
 		if !handle.health {
 			_ = c.server.filesystem.Release(handle.coreHandle)
 		}
 	}
-}
-
-func (c *nativeFSKitConnection) releaseSharedWindow(handle *nativeFSKitHandle) {
-	window := handle.sharedWindow
-	flag := handle.sharedWindowFlag
-	handle.sharedWindow = nil
-	handle.sharedWindowFlag = 0
-	if window == nil {
-		return
-	}
-	if flag == fskitproto.FlagSharedWindow && c.server.recycleSharedMemoryWindow(window) {
-		return
-	}
-	if flag == fskitproto.FlagSharedFileWindow && c.server.recycleSharedFileWindow(window) {
-		return
-	}
-	_ = window.Close()
 }
 
 func (c *nativeFSKitConnection) addHandle(coreHandle uint64, name string, flags int) uint64 {

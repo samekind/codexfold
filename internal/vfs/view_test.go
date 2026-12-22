@@ -179,3 +179,56 @@ func fixtureView(t *testing.T) (*View, []byte) {
 	}
 	return view, source
 }
+
+func TestViewLargeReadsMatchTheSourceAtEveryOffset(t *testing.T) {
+	random := rand.New(rand.NewSource(5))
+	reader := make(memoryReader)
+	manifest := fold.Manifest{Version: fold.ManifestVersion, Kind: fold.ManifestKind}
+	var source []byte
+	var last []byte
+	for len(source) < 3<<20 {
+		data := last
+		if data == nil || random.Intn(4) != 0 {
+			data = make([]byte, 1+random.Intn(40<<10))
+			for index := range data {
+				data[index] = byte(random.Uint32())
+			}
+		}
+		last = data
+		digest := sha256.Sum256(data)
+		key := hex.EncodeToString(digest[:])
+		reader[key] = data
+		manifest.Parts = append(manifest.Parts, fold.Part{Kind: fold.PartResidual, Object: fold.ObjectRef{SHA256: key, RawBytes: int64(len(data))}})
+		source = append(source, data...)
+	}
+	manifest.Source.Bytes = int64(len(source))
+	view, err := NewView(manifest, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 200 {
+		offset, length := random.Intn(len(source)), 1+random.Intn(2<<20)
+		got := make([]byte, length)
+		n, err := view.ReadAt(context.Background(), got, int64(offset))
+		want := source[offset:min(offset+length, len(source))]
+		if n != len(want) || !bytes.Equal(got[:n], want) || (n < length) != errors.Is(err, io.EOF) {
+			t.Fatalf("read %d bytes at %d: n=%d err=%v", length, offset, n, err)
+		}
+	}
+	// A part that cannot be read ends the read right before it.
+	broken := len(manifest.Parts) / 2
+	delete(reader, manifest.Parts[broken].Object.SHA256)
+	start := int64(0)
+	for index, part := range manifest.Parts {
+		if part.Object.SHA256 == manifest.Parts[broken].Object.SHA256 {
+			break
+		}
+		_ = index
+		start += part.Object.RawBytes
+	}
+	got := make([]byte, len(source))
+	n, err := view.ReadAt(context.Background(), got, 0)
+	if err == nil || errors.Is(err, io.EOF) || int64(n) != start || !bytes.Equal(got[:n], source[:n]) {
+		t.Fatalf("read across a missing part: n=%d err=%v, want %d bytes and an error", n, err, start)
+	}
+}

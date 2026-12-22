@@ -79,29 +79,11 @@ func writeRequiresKernelCacheInvalidation(
 
 final class CodexFoldCachedReadBlock {
     let count: Int
-
-    private enum Storage {
-        case data(Data)
-        case sharedWindow(WireSharedReadWindow, CodexFoldReadLease)
-    }
-
-    private let storage: Storage
+    private let data: Data
 
     init(data: Data) {
         self.count = data.count
-        self.storage = .data(data)
-    }
-
-    init(
-        sharedWindow: WireSharedReadWindow,
-        count: Int,
-        release: @escaping () -> Void
-    ) throws {
-        guard count >= 0, count <= sharedWindow.capacity else {
-            throw POSIXError(.EPROTO)
-        }
-        self.count = count
-        self.storage = .sharedWindow(sharedWindow, CodexFoldReadLease(release: release))
+        self.data = data
     }
 
     func copyBytes(
@@ -117,34 +99,13 @@ final class CodexFoldCachedReadBlock {
         }
         guard requestedCount > 0 else { return true }
 
-        switch storage {
-        case .data(let data):
-            _ = data.withUnsafeBytes { source in
-                Darwin.memcpy(
-                    destination,
-                    source.baseAddress!.advanced(by: sourceOffset),
-                    requestedCount
-                )
-            }
-            return true
-        case .sharedWindow(let window, _):
-            return window.copyBytes(
-                from: sourceOffset,
-                count: requestedCount,
-                to: destination
+        data.withUnsafeBytes { source in
+            _ = Darwin.memcpy(
+                destination,
+                source.baseAddress!.advanced(by: sourceOffset),
+                requestedCount
             )
         }
-    }
-}
-
-private final class CodexFoldReadLease {
-    private let release: () -> Void
-
-    init(release: @escaping () -> Void) {
-        self.release = release
-    }
-
-    deinit {
-        release()
+        return true
     }
 }
