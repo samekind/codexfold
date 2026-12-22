@@ -142,7 +142,9 @@ The dedicated transaction-interruption gate ran against a disposable fixture
 on the internal APFS Data volume, never against the real Codex home. The test
 binary is the Darwin-only `TestPowerLossCanary` harness in
 `internal/mountfs/power_loss_canary_darwin_test.go`; it uses the same native
-append journal and startup recovery function as the product path.
+append journal and startup recovery function as the product path. (Writes to
+unfolded files have since stopped using a journal, and the harness was removed
+with it; this section records the version tested at the time.)
 
 1. The harness wrote and `fsync`ed the recovery journal, then stopped at its
    explicit checkpoint before the product append write. It durably wrote one

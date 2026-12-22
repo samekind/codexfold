@@ -220,7 +220,6 @@ private final class CodexFoldIO {
     let handle: UInt64
     let path: String
     let writable: Bool
-    let openFlags: Int32
     let clientEpoch: UInt64
     private let foregroundFetchLock = NSLock()
     private let cacheLock = NSLock()
@@ -253,7 +252,6 @@ private final class CodexFoldIO {
         handle: UInt64,
         path: String,
         writable: Bool,
-        openFlags: Int32,
         clientEpoch: UInt64,
         size: UInt64,
         nativeReadFD: Int32? = nil,
@@ -264,7 +262,6 @@ private final class CodexFoldIO {
         self.handle = handle
         self.path = path
         self.writable = writable
-        self.openFlags = openFlags
         self.clientEpoch = clientEpoch
         self.fileSize = Self.normalizedFileSize(size)
         let readAheadPolicy = CodexFoldReadAheadPolicy(
@@ -365,19 +362,6 @@ private final class CodexFoldIO {
         resetReadCacheLocked()
         cacheLock.unlock()
         invalidatePrefetchChannels()
-    }
-
-    var supportsVerifiedWriteReplay: Bool {
-        openFlags & Int32(bitPattern: UInt32(1) << 31) != 0
-    }
-
-    func readForWriteVerification(offset: Int64, length: Int) throws -> Data {
-        try client.read(
-            handle: handle,
-            offset: offset,
-            length: length,
-            connection: connection
-        )
     }
 
     var usesNativeReadFD: Bool {
@@ -1278,7 +1262,7 @@ private final class CodexFoldVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWr
             var entry: WireEntry
             switch type {
             case .file:
-                let created = try client.create(itemPath, flags: O_RDWR | O_APPEND)
+                let created = try client.create(itemPath, flags: O_RDWR)
                 try client.handleOperation(.release, handle: created.1, connection: created.0)
                 created.0.close()
                 createdType = .file
@@ -1759,11 +1743,9 @@ private final class CodexFoldVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWr
             }
             closeIO(item.removeIO(ifSame: existing))
         }
-        var flags: Int32 = writable ? O_RDWR : O_RDONLY
-        if writable && item.entry.path.hasSuffix(".jsonl") && !item.entry.name.hasPrefix("._") {
-            flags |= O_APPEND
-            flags |= Int32(bitPattern: 1 << 31)
-        }
+        // The kernel gives every write its offset, appends included, so no
+        // file needs an append mode here.
+        let flags: Int32 = writable ? O_RDWR : O_RDONLY
         let binding = try client.openBinding(
             item.entry.path,
             flags: flags,
@@ -1775,7 +1757,6 @@ private final class CodexFoldVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWr
             handle: binding.opened.handle,
             path: item.entry.path,
             writable: writable,
-            openFlags: flags,
             clientEpoch: binding.clientEpoch,
             size: item.entry.size,
             nativeReadFD: binding.opened.nativeReadFD,
@@ -1824,6 +1805,8 @@ private final class CodexFoldVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWr
         throw POSIXError(.ETIMEDOUT)
     }
 
+    /// A write puts the same bytes at the same offset however often it runs, so
+    /// one whose reply was lost is simply sent again.
     private func writeWithRecovery(
         _ contents: Data,
         to item: CodexFoldItem,
@@ -1831,7 +1814,6 @@ private final class CodexFoldVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWr
     ) throws -> Int {
         guard !contents.isEmpty else { return 0 }
         var recoveryDeadline: Date?
-        var outcomeIsUncertain = false
         var attempts = 0
 
         while attempts < 8 {
@@ -1842,40 +1824,6 @@ private final class CodexFoldVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWr
             )
             io.invalidateReadCache()
 
-            if outcomeIsUncertain {
-                do {
-                    let existing = try io.readForWriteVerification(
-                        offset: offset,
-                        length: contents.count
-                    )
-                    switch wireWriteRecoveryDecision(
-                        existing: existing,
-                        requested: contents,
-                        supportsSnapshotReplay: io.supportsVerifiedWriteReplay
-                    ) {
-                    case .alreadyCommitted:
-                        return contents.count
-                    case .replaySnapshot:
-                        break
-                    case .conflict:
-                        throw POSIXError(.EIO)
-                    }
-                } catch {
-                    guard isRecoverableBindingError(error) else { throw error }
-                    let deadline = recoveryDeadline ?? Date().addingTimeInterval(frontendRecoveryTimeout)
-                    recoveryDeadline = deadline
-                    try client.recover(
-                        after: error,
-                        observedEpoch: io.clientEpoch,
-                        noLaterThan: deadline
-                    )
-                    closeIO(item.removeIO(ifSame: io))
-                    guard Date() <= deadline else { throw POSIXError(.ETIMEDOUT) }
-                    attempts += 1
-                    continue
-                }
-            }
-
             do {
                 let count = try client.write(
                     handle: io.handle,
@@ -1883,7 +1831,7 @@ private final class CodexFoldVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWr
                     data: contents,
                     connection: io.connection
                 )
-                guard count >= 0, count <= contents.count else {
+                guard count == contents.count else {
                     throw POSIXError(.EPROTO)
                 }
                 return count
@@ -1897,7 +1845,6 @@ private final class CodexFoldVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWr
                     noLaterThan: deadline
                 )
                 closeIO(item.removeIO(ifSame: io))
-                outcomeIsUncertain = true
                 guard Date() <= deadline else { throw POSIXError(.ETIMEDOUT) }
                 attempts += 1
             }

@@ -9,9 +9,11 @@ import (
 )
 
 const (
-	Version                     uint16 = 2
-	HeaderSize                         = 40
-	DefaultMaxPayload                  = 32 << 20
+	Version           uint16 = 2
+	HeaderSize               = 40
+	DefaultMaxPayload        = 32 << 20
+	// OpenFlagSnapshot is sent by extensions up to build 118 and ignored: every
+	// write is positional now.
 	OpenFlagSnapshot            uint32 = 1 << 31
 	CapabilityNativeReadFD      uint32 = 1 << 0
 	CapabilitySharedReadFD      uint32 = 1 << 1

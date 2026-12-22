@@ -7,20 +7,16 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 )
 
 const (
-	nativeAppendCrashHelperEnv = "CODEXFOLD_NATIVE_APPEND_CRASH_HELPER"
-	nativeAppendCrashRootEnv   = "CODEXFOLD_NATIVE_APPEND_CRASH_ROOT"
-	realCodexTraceBaseBytes    = 51836
-	realCodexTraceFinalBytes   = 57255
+	realCodexTraceBaseBytes  = 51836
+	realCodexTraceFinalBytes = 57255
 )
 
 type codexWriteReplayOperation struct {
@@ -82,9 +78,6 @@ func TestRealFuseReplaysSanitizedCodexWriteTraceAgainstAPFS(t *testing.T) {
 	if err != nil || !bytes.Equal(visible, want) {
 		t.Fatalf("mounted replay bytes=%d err=%v want=%d", len(visible), err, len(want))
 	}
-	if !completeJSONL(want) {
-		t.Fatal("trace replay fixture did not produce valid JSONL")
-	}
 
 	recordedMu.Lock()
 	joined := strings.Join(recorded, "\n")
@@ -110,144 +103,6 @@ func TestRealFuseReplaysSanitizedCodexWriteTraceAgainstAPFS(t *testing.T) {
 	}
 	stopMount()
 	waitForRealUnmount(t, mountPoint)
-}
-
-func TestRealFuseNativeAppendSIGKILLRecovery(t *testing.T) {
-	if os.Getenv(nativeAppendCrashHelperEnv) == "1" {
-		runNativeAppendCrashHelper(t)
-		return
-	}
-	if os.Getenv("CODEXFOLD_RUN_FUSE_TEST") != "1" {
-		t.Skip("set CODEXFOLD_RUN_FUSE_TEST=1 to run the real FUSE-T adapter test")
-	}
-	root := t.TempDir()
-	nativeRoot := filepath.Join(root, "native")
-	route := filepath.Join("sessions", "2026", "07", "16", "rollout-sigkill-recovery.jsonl")
-	nativePath := filepath.Join(nativeRoot, route)
-	mountPoint := filepath.Join(root, "mount")
-	if err := os.MkdirAll(filepath.Dir(nativePath), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(mountPoint, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	base := []byte("{\"record\":\"before-crash\"}\n")
-	crashTail := exactJSONLRecord(t, 128<<10, 'c')
-	if err := os.WriteFile(nativePath, base, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	command := exec.Command(os.Args[0], "-test.run=^TestRealFuseNativeAppendSIGKILLRecovery$", "-test.v")
-	command.Env = append(os.Environ(), nativeAppendCrashHelperEnv+"=1", nativeAppendCrashRootEnv+"="+root)
-	helperLogPath := filepath.Join(root, "crash-helper.log")
-	helperLog, err := os.Create(helperLogPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	command.Stdout, command.Stderr = helperLog, helperLog
-	runErr := command.Run()
-	closeErr := helperLog.Close()
-	output, readErr := os.ReadFile(helperLogPath)
-	if closeErr != nil || readErr != nil {
-		t.Fatalf("read crash helper log: close=%v read=%v", closeErr, readErr)
-	}
-	if runErr == nil {
-		t.Fatalf("crash helper exited normally: %s", output)
-	}
-	exitError, ok := runErr.(*exec.ExitError)
-	if !ok {
-		t.Fatalf("crash helper did not return an exit status: %v: %s", runErr, output)
-	}
-	waitStatus, ok := exitError.Sys().(syscall.WaitStatus)
-	if !ok || !waitStatus.Signaled() || waitStatus.Signal() != syscall.SIGKILL {
-		t.Fatalf("crash helper was not SIGKILLed: status=%v err=%v: %s", exitError.Sys(), runErr, output)
-	}
-
-	info, err := os.Stat(nativePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Size() <= int64(len(base)) || info.Size() >= int64(len(base)+len(crashTail)) {
-		t.Fatalf("crash did not leave a partial backing write: size=%d base=%d final=%d", info.Size(), len(base), len(base)+len(crashTail))
-	}
-	journalRoot := filepath.Join(nativeRoot, ".codexfold-native-journal")
-	entries, err := os.ReadDir(journalRoot)
-	if err != nil || len(entries) != 1 {
-		t.Fatalf("durable recovery journal missing after SIGKILL: entries=%d err=%v", len(entries), err)
-	}
-
-	filesystem := NewCanonical()
-	filesystem.SetNativeRoot(nativeRoot)
-	if err := filesystem.RecoverNativeAppendTransactions(); err != nil {
-		t.Fatalf("recover SIGKILL transaction: %v", err)
-	}
-	assertNativeBytes(t, nativePath, base)
-	assertEmptyJournal(t, journalRoot)
-
-	stopMount := startRealMount(t, mountPoint, filesystem)
-	target := filepath.Join(mountPoint, route)
-	waitForRealFile(t, target, base)
-	afterRecovery := []byte("{\"record\":\"after-recovery\"}\n")
-	file, err := os.OpenFile(target, os.O_WRONLY|os.O_APPEND, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n, writeErr := file.Write(afterRecovery); writeErr != nil || n != len(afterRecovery) {
-		_ = file.Close()
-		t.Fatalf("append after SIGKILL recovery: n=%d err=%v", n, writeErr)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatalf("close after SIGKILL recovery: %v", err)
-	}
-	want := append(append([]byte(nil), base...), afterRecovery...)
-	assertNativeBytes(t, nativePath, want)
-	if !completeJSONL(want) {
-		t.Fatal("post-recovery append produced invalid JSONL")
-	}
-	stopMount()
-	waitForRealUnmount(t, mountPoint)
-}
-
-func runNativeAppendCrashHelper(t *testing.T) {
-	root := os.Getenv(nativeAppendCrashRootEnv)
-	if root == "" {
-		t.Fatal("crash helper root is missing")
-	}
-	nativeRoot := filepath.Join(root, "native")
-	nativePath := filepath.Join(nativeRoot, "sessions", "2026", "07", "16", "rollout-sigkill-recovery.jsonl")
-	journalRoot := filepath.Join(nativeRoot, ".codexfold-native-journal")
-	tail := exactJSONLRecord(t, 128<<10, 'c')
-	nativeAppendJournalCheckpoint = func(record nativeAppendJournal, committedTail []byte) {
-		if !bytes.Equal(committedTail, tail) {
-			panic("checkpoint received an unexpected append tail")
-		}
-		file, err := os.OpenFile(record.TargetPath, os.O_WRONLY, 0)
-		if err != nil {
-			panic(err)
-		}
-		partial := committedTail[:len(committedTail)/2]
-		if n, err := file.WriteAt(partial, record.BaseSize); err != nil || n != len(partial) {
-			panic(fmt.Sprintf("partial crash write n=%d err=%v", n, err))
-		}
-		if err := file.Sync(); err != nil {
-			panic(err)
-		}
-		if err := file.Close(); err != nil {
-			panic(err)
-		}
-		if err := syscall.Kill(os.Getpid(), syscall.SIGKILL); err != nil {
-			panic(err)
-		}
-		select {}
-	}
-	info, err := os.Stat(nativePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := commitNativeAppend(nativePath, journalRoot, info.Size(), tail); err != nil {
-		t.Fatalf("crash checkpoint was not reached: %v", err)
-	}
-	t.Fatal("crash checkpoint was not reached")
 }
 
 func loadCodexWriteReplay(t *testing.T, path string) []codexWriteReplayOperation {
@@ -361,7 +216,7 @@ func exactJSONLRecord(t *testing.T, size int, fill byte) []byte {
 	record := append([]byte(nil), prefix...)
 	record = append(record, bytes.Repeat([]byte{fill}, size-len(prefix)-len(suffix))...)
 	record = append(record, suffix...)
-	if len(record) != size || !completeJSONL(record) {
+	if len(record) != size {
 		t.Fatalf("invalid exact JSONL record: size=%d want=%d", len(record), size)
 	}
 	return record

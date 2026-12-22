@@ -134,28 +134,6 @@ private func transportErrorSummary(_ error: any Error) -> String {
     return String(describing: error)
 }
 
-enum WireWriteRecoveryDecision: Equatable {
-    case alreadyCommitted
-    case replaySnapshot
-    case conflict
-}
-
-func wireWriteRecoveryDecision(
-    existing: Data,
-    requested: Data,
-    supportsSnapshotReplay: Bool
-) -> WireWriteRecoveryDecision {
-    if existing == requested {
-        return .alreadyCommitted
-    }
-    if supportsSnapshotReplay,
-       existing.count < requested.count,
-       requested.starts(with: existing) {
-        return .replaySnapshot
-    }
-    return .conflict
-}
-
 struct FrontendRecoveryStatus {
     enum State: String {
         case healthy

@@ -1447,7 +1447,7 @@ func TestCopyOnWriteRefusesABaseThatReadsBackWrong(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenWriter: %v", err)
 	}
-	if _, err := writer.WriteAt(context.Background(), []byte("X"), int64(len(source))); err == nil || !strings.Contains(err.Error(), "wrong content") {
+	if _, err := writer.WriteAt(context.Background(), []byte("\x00X"), 0); err == nil || !strings.Contains(err.Error(), "wrong content") {
 		t.Fatalf("WriteAt error = %v, want the base check to refuse", err)
 	}
 	_ = writer.Close()

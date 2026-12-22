@@ -4,41 +4,15 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"testing"
 )
 
-func TestNativeAppendGapFailsClosedAndCanRetry(t *testing.T) {
-	filesystem, route, nativePath, base := nativeAppendTestFilesystem(t, "gap")
-	handle := openNativeAppendTestHandle(t, filesystem, route)
-	defer filesystem.Release(handle)
-
-	record := []byte("{\"record\":1}\n")
-	if n, errno := filesystem.Write(handle, record, int64(len(base)+5)); errno != 0 || n != len(record) {
-		t.Fatalf("stage gapped append: n=%d errno=%v", n, errno)
-	}
-	if errno := filesystem.Fsync(handle); errno != 0 {
-		t.Fatalf("intermediate gapped fsync errno=%v", errno)
-	}
-	if errno := filesystem.Flush(handle); errno != syscall.EIO {
-		t.Fatalf("final gapped flush errno=%v, want EIO", errno)
-	}
-	assertNativeBytes(t, nativePath, base)
-
-	if n, errno := filesystem.Write(handle, record, int64(len(base))); errno != 0 || n != len(record) {
-		t.Fatalf("stage retry: n=%d errno=%v", n, errno)
-	}
-	if errno := filesystem.Fsync(handle); errno != 0 {
-		t.Fatalf("valid retry fsync: %v", errno)
-	}
-	assertNativeBytes(t, nativePath, append(append([]byte(nil), base...), record...))
-}
-
-func TestNativeGetattrDoesNotHideExternalGrowthBehindIdleAppendState(t *testing.T) {
+func TestNativeGetattrShowsExternalGrowth(t *testing.T) {
 	filesystem, route, nativePath, base := nativeAppendTestFilesystem(t, "external-growth")
 	handle, errno := filesystem.Open(route, os.O_RDONLY)
 	if errno != 0 {
@@ -64,162 +38,6 @@ func TestNativeGetattrDoesNotHideExternalGrowthBehindIdleAppendState(t *testing.
 	if errno != 0 || attribute.Size != want {
 		t.Fatalf("Getattr after external growth size=%d errno=%v, want %d", attribute.Size, errno, want)
 	}
-}
-
-func TestNativeAppendIntermediateFsyncKeepsPartialRecord(t *testing.T) {
-	filesystem, route, nativePath, base := nativeAppendTestFilesystem(t, "partial-fsync")
-	handle := openNativeAppendTestHandle(t, filesystem, route)
-	defer filesystem.Release(handle)
-	record := append([]byte("{\"payload\":\""), bytes.Repeat([]byte("x"), 96*1024)...)
-	record = append(record, []byte("\"}\n")...)
-	split := 32 * 1024
-	if n, errno := filesystem.Write(handle, record[:split], int64(len(base))); errno != 0 || n != split {
-		t.Fatalf("stage partial record: n=%d errno=%v", n, errno)
-	}
-	if errno := filesystem.Fsync(handle); errno != 0 {
-		t.Fatalf("intermediate fsync: %v", errno)
-	}
-	assertNativeBytes(t, nativePath, base)
-	if n, errno := filesystem.Write(handle, record[split:], int64(len(base)+split)); errno != 0 || n != len(record)-split {
-		t.Fatalf("finish record: n=%d errno=%v", n, errno)
-	}
-	if errno := filesystem.Fsync(handle); errno != 0 {
-		t.Fatalf("complete fsync: %v", errno)
-	}
-	assertNativeBytes(t, nativePath, append(append([]byte(nil), base...), record...))
-}
-
-func TestNativeAppendEarlyHandleReleaseDoesNotDiscardOtherWriter(t *testing.T) {
-	filesystem, route, nativePath, base := nativeAppendTestFilesystem(t, "multi-handle-release")
-	largeHandle := openNativeAppendTestHandle(t, filesystem, route)
-	smallHandle := openNativeAppendTestHandle(t, filesystem, route)
-	large := append([]byte("{\"large\":\""), bytes.Repeat([]byte("x"), 96*1024)...)
-	large = append(large, []byte("\"}\n")...)
-	small := []byte("{\"small\":true}\n")
-	split := 32 * 1024
-	if n, errno := filesystem.Write(largeHandle, large[:split], int64(len(base))); errno != 0 || n != split {
-		t.Fatalf("stage large prefix: n=%d errno=%v", n, errno)
-	}
-	if n, errno := filesystem.Write(smallHandle, small, int64(len(base)+len(large))); errno != 0 || n != len(small) {
-		t.Fatalf("stage later record: n=%d errno=%v", n, errno)
-	}
-	if errno := filesystem.Release(smallHandle); errno != 0 {
-		t.Fatalf("release later writer: %v", errno)
-	}
-	assertNativeBytes(t, nativePath, base)
-	if n, errno := filesystem.Write(largeHandle, large[split:], int64(len(base)+split)); errno != 0 || n != len(large)-split {
-		t.Fatalf("finish large record: n=%d errno=%v", n, errno)
-	}
-	if errno := filesystem.Release(largeHandle); errno != 0 {
-		t.Fatalf("release final writer: %v", errno)
-	}
-	want := append(append(append([]byte(nil), base...), large...), small...)
-	assertNativeBytes(t, nativePath, want)
-}
-
-func TestNativeAppendConflictingOverlapFailsImmediately(t *testing.T) {
-	filesystem, route, nativePath, base := nativeAppendTestFilesystem(t, "conflict")
-	handle := openNativeAppendTestHandle(t, filesystem, route)
-	defer filesystem.Release(handle)
-
-	record := []byte("{\"record\":1}\n")
-	if n, errno := filesystem.Write(handle, record, int64(len(base))); errno != 0 || n != len(record) {
-		t.Fatalf("stage record: n=%d errno=%v", n, errno)
-	}
-	if n, errno := filesystem.Write(handle, []byte("X"), int64(len(base)+2)); errno != syscall.EIO || n != 0 {
-		t.Fatalf("conflicting overlap: n=%d errno=%v, want n=0 EIO", n, errno)
-	}
-	attribute, errno := filesystem.Getattr(route)
-	if errno != 0 || attribute.Size != int64(len(base)) {
-		t.Fatalf("conflict remained visible: size=%d errno=%v", attribute.Size, errno)
-	}
-	assertNativeBytes(t, nativePath, base)
-
-	if n, errno := filesystem.Write(handle, record, int64(len(base))); errno != 0 || n != len(record) {
-		t.Fatalf("stage valid retry: n=%d errno=%v", n, errno)
-	}
-	if errno := filesystem.Fsync(handle); errno != 0 {
-		t.Fatalf("valid retry fsync: %v", errno)
-	}
-}
-
-func TestNativeAppendIdenticalRetriesStayDeduplicated(t *testing.T) {
-	filesystem, route, _, base := nativeAppendTestFilesystem(t, "deduplicated")
-	handle := openNativeAppendTestHandle(t, filesystem, route)
-	defer filesystem.Release(handle)
-	record := []byte("{\"record\":1}\n")
-	for index := 0; index < 10_000; index++ {
-		if n, errno := filesystem.Write(handle, record, int64(len(base))); errno != 0 || n != len(record) {
-			t.Fatalf("retry %d: n=%d errno=%v", index, n, errno)
-		}
-	}
-	state := filesystem.handles[handle].nativeAppend
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if len(state.segments) != 1 || len(state.segments[0].data) != len(record) {
-		t.Fatalf("duplicate retries retained: segments=%d bytes=%d", len(state.segments), len(state.segments[0].data))
-	}
-}
-
-func TestNativeAppendFlushCommits(t *testing.T) {
-	filesystem, route, nativePath, base := nativeAppendTestFilesystem(t, "flush")
-	handle := openNativeAppendTestHandle(t, filesystem, route)
-	defer filesystem.Release(handle)
-	record := []byte("{\"flush\":true}\n")
-	if n, errno := filesystem.Write(handle, record, int64(len(base))); errno != 0 || n != len(record) {
-		t.Fatalf("stage append: n=%d errno=%v", n, errno)
-	}
-	if errno := filesystem.Flush(handle); errno != 0 {
-		t.Fatalf("flush: %v", errno)
-	}
-	assertNativeBytes(t, nativePath, append(append([]byte(nil), base...), record...))
-}
-
-func TestNativeAppendReleaseCommits(t *testing.T) {
-	filesystem, route, nativePath, base := nativeAppendTestFilesystem(t, "release")
-	handle := openNativeAppendTestHandle(t, filesystem, route)
-	record := []byte("{\"release\":true}\n")
-	if n, errno := filesystem.Write(handle, record, int64(len(base))); errno != 0 || n != len(record) {
-		t.Fatalf("stage append: n=%d errno=%v", n, errno)
-	}
-	if errno := filesystem.Release(handle); errno != 0 {
-		t.Fatalf("release: %v", errno)
-	}
-	assertNativeBytes(t, nativePath, append(append([]byte(nil), base...), record...))
-}
-
-func TestNativeAppendTruncateFailsWhilePending(t *testing.T) {
-	filesystem, route, nativePath, base := nativeAppendTestFilesystem(t, "truncate")
-	handle := openNativeAppendTestHandle(t, filesystem, route)
-	defer filesystem.Release(handle)
-	record := []byte("{\"pending\":true}\n")
-	if n, errno := filesystem.Write(handle, record, int64(len(base))); errno != 0 || n != len(record) {
-		t.Fatalf("stage append: n=%d errno=%v", n, errno)
-	}
-	if errno := filesystem.Truncate(handle, 0); errno != syscall.EIO {
-		t.Fatalf("handle truncate errno=%v, want EIO", errno)
-	}
-	if errno := filesystem.TruncatePath(route, 0); errno != syscall.EIO {
-		t.Fatalf("path truncate errno=%v, want EIO", errno)
-	}
-	assertNativeBytes(t, nativePath, base)
-	if errno := filesystem.Fsync(handle); errno != 0 {
-		t.Fatalf("commit after rejected truncate: %v", errno)
-	}
-}
-
-func TestNativeAppendRejectsInvalidUTF8(t *testing.T) {
-	filesystem, route, nativePath, base := nativeAppendTestFilesystem(t, "utf8")
-	handle := openNativeAppendTestHandle(t, filesystem, route)
-	defer filesystem.Release(handle)
-	invalid := []byte{'{', '"', 'x', '"', ':', '"', 0xff, '"', '}', '\n'}
-	if n, errno := filesystem.Write(handle, invalid, int64(len(base))); errno != 0 || n != len(invalid) {
-		t.Fatalf("stage invalid UTF-8: n=%d errno=%v", n, errno)
-	}
-	if errno := filesystem.Fsync(handle); errno != syscall.EIO {
-		t.Fatalf("invalid UTF-8 fsync errno=%v, want EIO", errno)
-	}
-	assertNativeBytes(t, nativePath, base)
 }
 
 func TestNativeAppendHandlesLargeOutOfOrderRecords(t *testing.T) {
@@ -488,4 +306,18 @@ func TestVolumeSyncFlushesOnlyHandlesThatWrote(t *testing.T) {
 	if pending != 0 {
 		t.Fatalf("a released handle is still visited by volume syncs: %d", pending)
 	}
+}
+
+// writeNativeAppendJournal leaves the journal a version up to v0.4.0-beta.3
+// would have left behind.
+func writeNativeAppendJournal(root string, record nativeAppendJournal) (string, error) {
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", err
+	}
+	data, err := json.Marshal(record)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(root, "interrupted.json")
+	return path, os.WriteFile(path, data, 0o600)
 }

@@ -9,7 +9,6 @@ private enum BackendRecoveryTests {
         try testDirectoryEnumerationContinuation()
         try testTransportClassification()
         try testConnectErrorClassification()
-        try testWriteRecoveryDecisions()
         try testRecoveryRetriesBeforeSuccess()
         try testRecoveryRereadsDescriptor()
         try testConcurrentCallersShareRecovery()
@@ -64,42 +63,6 @@ private enum BackendRecoveryTests {
         try require(
             !isWireTransportError(wireConnectError(EINVAL)),
             "an unrelated connect failure must not trigger recovery"
-        )
-    }
-
-    private static func testWriteRecoveryDecisions() throws {
-        let request = Data("{\"ok\":true}\n".utf8)
-        try require(
-            wireWriteRecoveryDecision(
-                existing: request,
-                requested: request,
-                supportsSnapshotReplay: true
-            ) == .alreadyCommitted,
-            "identical bytes must prove that a write committed"
-        )
-        try require(
-            wireWriteRecoveryDecision(
-                existing: request.prefix(4),
-                requested: request,
-                supportsSnapshotReplay: true
-            ) == .replaySnapshot,
-            "a matching snapshot prefix may be replayed"
-        )
-        try require(
-            wireWriteRecoveryDecision(
-                existing: request.prefix(4),
-                requested: request,
-                supportsSnapshotReplay: false
-            ) == .conflict,
-            "ordinary writes must not replay an uncertain prefix"
-        )
-        try require(
-            wireWriteRecoveryDecision(
-                existing: Data("DIFFERENT".utf8),
-                requested: request,
-                supportsSnapshotReplay: true
-            ) == .conflict,
-            "divergent bytes must stop recovery"
         )
     }
 

@@ -670,9 +670,6 @@ func TestNativeFSKitMountedReadAheadCoherency(t *testing.T) {
 	}
 	copy(line[len(line)-len(suffix):], suffix)
 	content := bytes.Repeat(line, 4*blockSize/lineSize)
-	if !completeJSONL(content) {
-		t.Fatal("read-ahead fixture is not valid JSONL")
-	}
 	writeMountedTestFile(t, mountedPath, content)
 
 	reader, err := os.Open(mountedPath)
@@ -744,9 +741,6 @@ func TestNativeFSKitMountedReadAheadCoherency(t *testing.T) {
 		t.Fatal(err)
 	}
 	copy(content[writeOffset:], replacement)
-	if !completeJSONL(content) {
-		t.Fatal("mounted overwrite made the fixture invalid JSONL")
-	}
 	assertOpenFileRange(t, reader, content, writeOffset, len(replacement))
 
 	truncateSize := int64(blockSize + lineSize)
@@ -754,9 +748,6 @@ func TestNativeFSKitMountedReadAheadCoherency(t *testing.T) {
 		t.Fatalf("mounted truncate: %v", err)
 	}
 	truncated := content[:truncateSize]
-	if !completeJSONL(truncated) {
-		t.Fatal("truncated fixture is not valid JSONL")
-	}
 	truncateBuffer := make([]byte, 4096)
 	n, err = reader.ReadAt(truncateBuffer, truncateSize-100)
 	if !errors.Is(err, io.EOF) || n != 100 || !bytes.Equal(truncateBuffer[:n], truncated[truncateSize-100:]) {
@@ -781,9 +772,6 @@ func TestNativeFSKitMountedReadAheadCoherency(t *testing.T) {
 		t.Fatal(err)
 	}
 	copy(truncated[externalOffset:], externalReplacement)
-	if !completeJSONL(truncated) {
-		t.Fatal("external overwrite made the fixture invalid JSONL")
-	}
 	waitForOpenFileRange(t, reader, truncated, externalOffset, len(externalReplacement), 3*time.Second)
 
 	renamedPath := filepath.Join(root, "read-ahead-renamed.jsonl")

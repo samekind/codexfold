@@ -1,7 +1,6 @@
 package mountfs
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -301,8 +300,6 @@ type nativeFSKitHandle struct {
 	coreHandle       uint64
 	path             string
 	flags            int
-	snapshotWrite    bool
-	snapshotFloor    int64
 	health           bool
 	sharedWindow     *nativeSharedReadWindow
 	sharedWindowFlag uint32
@@ -1169,7 +1166,7 @@ func (c *nativeFSKitConnection) dispatch(operation fskitproto.Op, payload []byte
 		if errno != 0 {
 			return nil, int32(errno)
 		}
-		handle := c.addHandle(coreHandle, name, openFlags, flags&fskitproto.OpenFlagSnapshot != 0)
+		handle := c.addHandle(coreHandle, name, openFlags)
 		encoder := fskitproto.NewEncoder(8)
 		encoder.Uint64(handle)
 		return encoder.Data(), 0
@@ -1190,7 +1187,7 @@ func (c *nativeFSKitConnection) dispatch(operation fskitproto.Op, payload []byte
 		if errno != 0 {
 			return nil, int32(errno)
 		}
-		handle := c.addHandle(coreHandle, name, openFlags, flags&fskitproto.OpenFlagSnapshot != 0)
+		handle := c.addHandle(coreHandle, name, openFlags)
 		c.server.filesystem.bumpNamespaceVersion()
 		c.server.nodes.acceptVersion(c.server.filesystem.NamespaceVersion())
 		entry, errno := c.server.entry(name)
@@ -1247,14 +1244,12 @@ func (c *nativeFSKitConnection) dispatch(operation fskitproto.Op, payload []byte
 		if handleState.health {
 			return nil, int32(syscall.EROFS)
 		}
-		n, normalized, errno := c.writeHandle(handleState, data, offset)
+		n, errno := c.server.filesystem.Write(handleState.coreHandle, data, offset)
 		if errno != 0 {
 			return nil, int32(errno)
 		}
 		c.server.activity.recordWrite(n)
-		if attribute, attrErrno := c.server.filesystem.Getattr(handleState.path); attrErrno == 0 {
-			c.server.record(fmt.Sprintf("write_result handle=%d reported=%d normalized=%t visible=%d", handle, n, normalized, attribute.Size))
-		}
+		c.server.record(fmt.Sprintf("write_result handle=%d reported=%d", handle, n))
 		encoder := fskitproto.NewEncoder(4)
 		encoder.Uint32(uint32(n))
 		return encoder.Data(), 0
@@ -1461,95 +1456,18 @@ func (c *nativeFSKitConnection) releaseSharedWindow(handle *nativeFSKitHandle) {
 	_ = window.Close()
 }
 
-func (c *nativeFSKitConnection) addHandle(coreHandle uint64, name string, flags int, snapshotWrite bool) uint64 {
+func (c *nativeFSKitConnection) addHandle(coreHandle uint64, name string, flags int) uint64 {
 	handle := c.nextHandle
 	c.nextHandle++
-	c.handles[handle] = &nativeFSKitHandle{
-		coreHandle: coreHandle, path: name, flags: flags,
-		snapshotWrite: snapshotWrite, snapshotFloor: -1,
-	}
+	c.handles[handle] = &nativeFSKitHandle{coreHandle: coreHandle, path: name, flags: flags}
 	return handle
 }
 
 func (c *nativeFSKitConnection) addHealthHandle(name string, flags int) uint64 {
 	handle := c.nextHandle
 	c.nextHandle++
-	c.handles[handle] = &nativeFSKitHandle{path: name, flags: flags, health: true, snapshotFloor: -1}
+	c.handles[handle] = &nativeFSKitHandle{path: name, flags: flags, health: true}
 	return handle
-}
-
-func (c *nativeFSKitConnection) writeHandle(handle *nativeFSKitHandle, data []byte, offset int64) (int, bool, syscall.Errno) {
-	if !handle.snapshotWrite || len(data) == 0 {
-		n, errno := c.server.filesystem.Write(handle.coreHandle, data, offset)
-		return n, false, errno
-	}
-	currentPath, errno := c.server.filesystem.HandlePath(handle.coreHandle)
-	if errno != 0 {
-		return 0, false, errno
-	}
-	handle.path = currentPath
-	attribute, errno := c.server.filesystem.Getattr(currentPath)
-	if errno != 0 {
-		return 0, false, errno
-	}
-	currentSize := attribute.Size
-	if offset < 0 || offset > currentSize {
-		return c.fallbackSnapshotWrite(handle, data, offset)
-	}
-	overlap := min(int64(len(data)), currentSize-offset)
-	current := make([]byte, overlap)
-	if overlap > 0 {
-		n, readErrno := c.server.filesystem.Read(handle.coreHandle, current, offset)
-		if readErrno != 0 {
-			return 0, false, readErrno
-		}
-		current = current[:n]
-	}
-	common := commonPrefixBytes(current, data)
-	if common == len(data) {
-		return len(data), true, 0
-	}
-	if common == len(current) && offset+int64(common) == currentSize && completeJSONL(data[common:]) {
-		floor := currentSize
-		n, writeErrno := c.server.filesystem.Write(handle.coreHandle, data[common:], currentSize)
-		if writeErrno == 0 {
-			handle.snapshotFloor = floor
-			return len(data), true, 0
-		}
-		return n, true, writeErrno
-	}
-	if handle.snapshotFloor >= offset && handle.snapshotFloor <= offset+int64(len(data)) {
-		floorIndex := int(handle.snapshotFloor - offset)
-		if floorIndex <= len(current) && bytes.Equal(data[:floorIndex], current[:floorIndex]) && completeJSONL(data[floorIndex:]) {
-			n, writeErrno := c.server.filesystem.Write(handle.coreHandle, data[floorIndex:], currentSize)
-			if writeErrno == 0 {
-				return len(data), true, 0
-			}
-			return n, true, writeErrno
-		}
-	}
-	return c.fallbackSnapshotWrite(handle, data, offset)
-}
-
-func (c *nativeFSKitConnection) fallbackSnapshotWrite(handle *nativeFSKitHandle, data []byte, offset int64) (int, bool, syscall.Errno) {
-	if errno := c.server.filesystem.UseRandomWrites(handle.coreHandle); errno != 0 {
-		return 0, false, errno
-	}
-	handle.flags &^= os.O_APPEND
-	handle.snapshotWrite = false
-	handle.snapshotFloor = -1
-	n, writeErrno := c.server.filesystem.Write(handle.coreHandle, data, offset)
-	return n, false, writeErrno
-}
-
-func commonPrefixBytes(left []byte, right []byte) int {
-	limit := min(len(left), len(right))
-	for index := 0; index < limit; index++ {
-		if left[index] != right[index] {
-			return index
-		}
-	}
-	return limit
 }
 
 func (s *nativeFSKitServer) readDir(name string) ([]fskitproto.Entry, syscall.Errno) {

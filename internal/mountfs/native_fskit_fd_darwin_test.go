@@ -725,7 +725,8 @@ func TestNativeFSKitServerFallsBackWhenReadFDPreparationFailsBeforeResponse(t *t
 		t.Fatalf("open native file errno=%v", errno)
 	}
 	defer filesystem.Release(coreHandle)
-	if err := os.Remove(nativePath); err != nil {
+	coreState, _ := filesystem.handle(coreHandle)
+	if err := coreState.native.Close(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -740,7 +741,7 @@ func TestNativeFSKitServerFallsBackWhenReadFDPreparationFailsBeforeResponse(t *t
 		},
 		conn: serverConnection,
 		handles: map[uint64]*nativeFSKitHandle{
-			7: {coreHandle: coreHandle, path: wirePath, flags: os.O_RDONLY, snapshotFloor: -1},
+			7: {coreHandle: coreHandle, path: wirePath, flags: os.O_RDONLY},
 		},
 		capabilities: fskitproto.CapabilityNativeReadFD,
 	}

@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path"
-	"path/filepath"
 	"time"
 
 	"github.com/samekind/codexfold/internal/vfs"
@@ -170,7 +169,6 @@ func (f *Filesystem) EnrollNativeFile(ctx context.Context, id, route string, obs
 		durable = false
 	}
 	f.sessions[id], f.owners[id], f.paths[route] = session, owner, id
-	delete(f.nativeAppends, filepath.Clean(source))
 	f.ensureDirectoryChainLocked(path.Dir(route))
 	f.bumpNamespaceVersion()
 	if durable {

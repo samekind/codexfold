@@ -67,7 +67,7 @@ func TestFilesystemListsStatsReadsAndAppendsSession(t *testing.T) {
 	if errno != 0 {
 		t.Fatalf("Open append errno=%v", errno)
 	}
-	if n, errno := filesystem.Write(writeHandle, []byte("-tail"), 0); errno != 0 || n != 5 {
+	if n, errno := filesystem.Write(writeHandle, []byte("-tail"), int64(len(source))); errno != 0 || n != 5 {
 		t.Fatalf("Write append = %d errno=%v", n, errno)
 	}
 	if errno := filesystem.Fsync(writeHandle); errno != 0 {
@@ -141,65 +141,6 @@ func TestFilesystemWriteAtVisibleEOFUsesDeltaWithoutCopyOnWrite(t *testing.T) {
 	want := append(append([]byte(nil), source...), tail...)
 	if !bytes.Equal(current, want) {
 		t.Fatalf("visible bytes differ: got=%q want=%q", current, want)
-	}
-}
-
-func TestFilesystemStaleTailOffsetAppendsCompleteJSONLRecord(t *testing.T) {
-	source := []byte("{\"record\":0}\n")
-	session := mountSessionFixture(t, "session", source)
-	filesystem := New()
-	if err := filesystem.AddSession("session", session); err != nil {
-		t.Fatal(err)
-	}
-	handle, errno := filesystem.Open("/session.jsonl", os.O_RDWR)
-	if errno != 0 {
-		t.Fatalf("Open writer errno=%v", errno)
-	}
-	t.Cleanup(func() { _ = filesystem.Release(handle) })
-	first := []byte("{\"record\":1}\n")
-	second := []byte("{\"record\":2}\n")
-	staleEOF := int64(len(source))
-	if n, errno := filesystem.Write(handle, first, staleEOF); errno != 0 || n != len(first) {
-		t.Fatalf("first append = %d errno=%v", n, errno)
-	}
-	if n, errno := filesystem.Write(handle, second, staleEOF); errno != 0 || n != len(second) {
-		t.Fatalf("stale-offset append = %d errno=%v", n, errno)
-	}
-	if state := session.State(); state.BackingPath != "" {
-		t.Fatalf("stale JSONL tail offset created copy-on-write backing %q", state.BackingPath)
-	}
-	want := append(append(append([]byte(nil), source...), first...), second...)
-	current := make([]byte, len(want))
-	if n, errno := filesystem.Read(handle, current, 0); errno != 0 || n != len(want) {
-		t.Fatalf("Read after stale-offset append = %d errno=%v", n, errno)
-	}
-	if !bytes.Equal(current, want) {
-		t.Fatalf("visible bytes differ: got=%q want=%q", current, want)
-	}
-}
-
-func TestFilesystemStaleTailOffsetWithArbitraryBytesUsesCopyOnWrite(t *testing.T) {
-	source := []byte("{\"record\":0}\n")
-	session := mountSessionFixture(t, "session", source)
-	filesystem := New()
-	if err := filesystem.AddSession("session", session); err != nil {
-		t.Fatal(err)
-	}
-	handle, errno := filesystem.Open("/session.jsonl", os.O_RDWR)
-	if errno != 0 {
-		t.Fatalf("Open writer errno=%v", errno)
-	}
-	t.Cleanup(func() { _ = filesystem.Release(handle) })
-	first := []byte("{\"record\":1}\n")
-	staleEOF := int64(len(source))
-	if n, errno := filesystem.Write(handle, first, staleEOF); errno != 0 || n != len(first) {
-		t.Fatalf("first append = %d errno=%v", n, errno)
-	}
-	if n, errno := filesystem.Write(handle, []byte("PATCH"), staleEOF); errno != 0 || n != len("PATCH") {
-		t.Fatalf("random write = %d errno=%v", n, errno)
-	}
-	if state := session.State(); state.BackingPath == "" {
-		t.Fatal("arbitrary stale-offset write did not create copy-on-write backing")
 	}
 }
 
@@ -298,111 +239,6 @@ func TestNativePassthroughRetryAtOverlappingOffsetIsIdempotent(t *testing.T) {
 	want := append(append([]byte(nil), base...), record...)
 	if !bytes.Equal(got, want) {
 		t.Fatalf("overlapping retry was appended: got=%q want=%q", got, want)
-	}
-}
-
-func TestNativePassthroughStagesAppendUntilFsync(t *testing.T) {
-	root := t.TempDir()
-	nativeRoot := filepath.Join(root, "native")
-	route := "/sessions/2026/07/16/rollout-staged.jsonl"
-	nativePath := nativePathFromRoot(nativeRoot, route)
-	if err := os.MkdirAll(filepath.Dir(nativePath), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	base := []byte("{\"record\":0}\n")
-	if err := os.WriteFile(nativePath, base, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	filesystem := NewCanonical()
-	filesystem.SetNativeRoot(nativeRoot)
-	writer, errno := filesystem.Open(route, os.O_WRONLY|os.O_APPEND)
-	if errno != 0 {
-		t.Fatalf("open writer: %v", errno)
-	}
-	defer filesystem.Release(writer)
-	record := []byte("{\"record\":1}\n")
-	if n, errno := filesystem.Write(writer, record, int64(len(base))); errno != 0 || n != len(record) {
-		t.Fatalf("stage append: n=%d errno=%v", n, errno)
-	}
-
-	backing, err := os.ReadFile(nativePath)
-	if err != nil || !bytes.Equal(backing, base) {
-		t.Fatalf("uncommitted bytes reached backing: got=%q err=%v", backing, err)
-	}
-	attribute, errno := filesystem.Getattr(route)
-	if errno != 0 || attribute.Size != int64(len(base)+len(record)) {
-		t.Fatalf("visible staged size=%d errno=%v", attribute.Size, errno)
-	}
-	reader, errno := filesystem.Open(route, os.O_RDONLY)
-	if errno != 0 {
-		t.Fatalf("open staged reader: %v", errno)
-	}
-	defer filesystem.Release(reader)
-	visible := make([]byte, len(base)+len(record))
-	if n, errno := filesystem.Read(reader, visible, 0); errno != 0 || n != len(visible) {
-		t.Fatalf("read staged bytes: n=%d errno=%v", n, errno)
-	}
-	want := append(append([]byte(nil), base...), record...)
-	if !bytes.Equal(visible, want) {
-		t.Fatalf("staged visible bytes=%q want=%q", visible, want)
-	}
-
-	if errno := filesystem.Fsync(writer); errno != 0 {
-		t.Fatalf("commit staged append: %v", errno)
-	}
-	backing, err = os.ReadFile(nativePath)
-	if err != nil || !bytes.Equal(backing, want) {
-		t.Fatalf("committed backing=%q err=%v", backing, err)
-	}
-}
-
-func TestNativePassthroughInvalidAppendFailsClosed(t *testing.T) {
-	root := t.TempDir()
-	nativeRoot := filepath.Join(root, "native")
-	route := "/sessions/2026/07/16/rollout-invalid.jsonl"
-	nativePath := nativePathFromRoot(nativeRoot, route)
-	if err := os.MkdirAll(filepath.Dir(nativePath), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	base := []byte("{\"record\":0}\n")
-	if err := os.WriteFile(nativePath, base, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	filesystem := NewCanonical()
-	filesystem.SetNativeRoot(nativeRoot)
-	writer, errno := filesystem.Open(route, os.O_WRONLY|os.O_APPEND)
-	if errno != 0 {
-		t.Fatalf("open writer: %v", errno)
-	}
-	defer filesystem.Release(writer)
-	if n, errno := filesystem.Write(writer, []byte("not-json\n"), int64(len(base))); errno != 0 || n != len("not-json\n") {
-		t.Fatalf("stage invalid append: n=%d errno=%v", n, errno)
-	}
-	if errno := filesystem.Fsync(writer); errno != syscall.EIO {
-		t.Fatalf("invalid append fsync errno=%v, want EIO", errno)
-	}
-	backing, err := os.ReadFile(nativePath)
-	if err != nil || !bytes.Equal(backing, base) {
-		t.Fatalf("invalid append changed backing: got=%q err=%v", backing, err)
-	}
-	attribute, errno := filesystem.Getattr(route)
-	if errno != 0 || attribute.Size != int64(len(base)) {
-		t.Fatalf("invalid append remained visible: size=%d errno=%v", attribute.Size, errno)
-	}
-
-	record := []byte("{\"record\":1}\n")
-	if n, errno := filesystem.Write(writer, record, int64(len(base))); errno != 0 || n != len(record) {
-		t.Fatalf("retry valid append: n=%d errno=%v", n, errno)
-	}
-	if errno := filesystem.Fsync(writer); errno != 0 {
-		t.Fatalf("commit valid retry: %v", errno)
-	}
-	want := append(append([]byte(nil), base...), record...)
-	backing, err = os.ReadFile(nativePath)
-	if err != nil || !bytes.Equal(backing, want) {
-		t.Fatalf("valid retry backing=%q err=%v", backing, err)
 	}
 }
 
@@ -1008,7 +844,7 @@ func TestCanonicalFilesystemPassesThroughNativeSessionFiles(t *testing.T) {
 	}
 }
 
-func TestCanonicalFilesystemNativeStreamReadFallsBackForVirtualAndPendingFiles(t *testing.T) {
+func TestCanonicalFilesystemNativeStreamReadFallsBackForVirtualFiles(t *testing.T) {
 	root := t.TempDir()
 	pathName := "/sessions/2026/07/12/stream.jsonl"
 	nativePath := nativePathFromRoot(root, pathName)
@@ -1043,25 +879,15 @@ func TestCanonicalFilesystemNativeStreamReadFallsBackForVirtualAndPendingFiles(t
 	}
 	pending := []byte("{\"pending\":true}\n")
 	if written, errno := filesystem.Write(writer, pending, int64(len("native-content\n"))); errno != 0 || written != len(pending) {
-		t.Fatalf("stage append written=%d errno=%v", written, errno)
+		t.Fatalf("append written=%d errno=%v", written, errno)
 	}
-	handled, _, err = filesystem.StreamNativeRead(nativeHandle, 0, 64, func(_ *os.File, _ int64, _ int) (int, error) {
-		t.Fatal("pending append unexpectedly used native stream")
-		return 0, nil
+	var appended []byte
+	handled, n, err = filesystem.StreamNativeRead(nativeHandle, 0, 64, func(file *os.File, offset int64, length int) (int, error) {
+		appended = make([]byte, length)
+		return file.ReadAt(appended, offset)
 	})
-	if handled || err != nil {
-		t.Fatalf("pending append stream handled=%t err=%v, want fallback", handled, err)
-	}
-	var pendingStream []byte
-	pendingTotals := make(map[int]struct{})
-	n, err = filesystem.StreamBufferedRead(nativeHandle, 0, 64, 4, func(total int, chunk []byte) error {
-		pendingTotals[total] = struct{}{}
-		pendingStream = append(pendingStream, chunk...)
-		return nil
-	})
-	wantPending := append([]byte("native-content\n"), pending...)
-	if err != nil || n != len(wantPending) || !bytes.Equal(pendingStream, wantPending) || len(pendingTotals) != 1 {
-		t.Fatalf("pending buffered stream n=%d err=%v totals=%v bytes=%q", n, err, pendingTotals, pendingStream)
+	if want := append([]byte("native-content\n"), pending...); !handled || err != nil || n != len(want) || !bytes.Equal(appended, want) {
+		t.Fatalf("stream after append handled=%t n=%d err=%v bytes=%q", handled, n, err, appended)
 	}
 	if errno := filesystem.Release(writer); errno != 0 {
 		t.Fatalf("release append handle errno=%v", errno)

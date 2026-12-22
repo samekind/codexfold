@@ -27,8 +27,8 @@ func TestAppendNoSpaceRollsBackPartialRecordAndCanRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed := []byte("{\"retry\":true}\n")
-	writer.appendWrite = func(f *os.File, p []byte) (int, error) {
-		n, err := f.Write(p[:len(p)/2])
+	writer.write = func(f *os.File, p []byte, offset int64) (int, error) {
+		n, err := f.WriteAt(p[:len(p)/2], offset)
 		if err != nil {
 			return n, err
 		}
@@ -41,7 +41,7 @@ func TestAppendNoSpaceRollsBackPartialRecordAndCanRetry(t *testing.T) {
 	if err != nil || !bytes.Equal(got, before) {
 		t.Fatalf("accepted bytes changed or partial record survived: %q %v", got, err)
 	}
-	writer.appendWrite = nil
+	writer.write = nil
 	if n, err := writer.Append(context.Background(), failed); n != len(failed) || err != nil {
 		t.Fatalf("retry: n=%d err=%v", n, err)
 	}
