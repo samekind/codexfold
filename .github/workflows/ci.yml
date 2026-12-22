@@ -69,6 +69,57 @@ jobs:
           version: "~> v2"
           args: check
 
+  # Builds what a release would ship and follows the README with it, on the
+  # oldest Ubuntu the Linux archive has to run on.
+  linux-mount:
+    name: linux-mount
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install FUSE3 and the arm64 compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fuse3 libfuse3-dev gcc-aarch64-linux-gnu
+      - name: Build the release archives
+        uses: goreleaser/goreleaser-action@v7.2.3
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --snapshot --clean --skip=publish
+      - name: List the archives
+        run: |
+          for archive in dist/*.tar.gz dist/*.zip; do
+            echo "$archive"
+            case "$archive" in
+              *.zip) unzip -l "$archive" ;;
+              *) tar -tzf "$archive" ;;
+            esac
+          done
+      - name: Start a systemd user session
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+      - name: Install, fold, write and uninstall from the archive
+        run: |
+          mkdir "$RUNNER_TEMP/archive"
+          tar -xzf dist/codexfold_*_linux_x86_64.tar.gz -C "$RUNNER_TEMP/archive"
+          ./scripts/test-linux-install.sh "$RUNNER_TEMP/archive/codexfold"
+      - name: Test the FUSE3 mount and the systemd service
+        env:
+          CGO_ENABLED: "1"
+          CODEXFOLD_RUN_FUSE3_TEST: "1"
+          CODEXFOLD_RUN_SYSTEMD_USER_TEST: "1"
+        run: |
+          go test -tags "fuse fuse3" ./internal/mountfs ./internal/service -count=1 -timeout 10m
+          go test -tags "fuse fuse3" ./internal/cli -run 'TestRealLinux' -count=1 -timeout 5m
+
   windows-compile:
     # Preserve the required-check name while expanding its coverage.
     name: windows-compile
@@ -94,6 +145,19 @@ jobs:
           go build -tags winfsp -o "$env:RUNNER_TEMP/codexfold-winfsp.exe" ./cmd/codexfold
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go build -ldflags='-H=windowsgui' -o "$env:RUNNER_TEMP/codexfold-tray.exe" ./cmd/codexfold-tray
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check that the setup script finds the programs of a release archive
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'archive'
+          $codexHome = Join-Path $env:RUNNER_TEMP 'codex'
+          New-Item -ItemType Directory -Path $archive, $codexHome -Force | Out-Null
+          New-Item -ItemType File -Path (Join-Path $codexHome 'state_5.sqlite') -Force | Out-Null
+          Copy-Item -Recurse scripts $archive
+          foreach ($program in 'codexfold','codexfold-enroll','codexfold-tray','codexfold-home-backup') {
+            Copy-Item "$env:RUNNER_TEMP/codexfold-winfsp.exe" (Join-Path $archive "$program.exe")
+          }
+          $preview = & (Join-Path $archive 'scripts/enable-windows-local.ps1') -CodexHome $codexHome | ConvertFrom-Json
+          if ($preview.Apply -ne $false) { throw 'unexpected preview' }
 
   race:
     name: race

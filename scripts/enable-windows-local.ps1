@@ -5,7 +5,7 @@ param(
 )
 . (Join-Path $PSScriptRoot 'windows-local-common.ps1')
 $paths = Get-LocalFoldPaths $CodexHome $MountDrive
-foreach ($path in @($paths.Candidate,$paths.TrayCandidate,$paths.BackupTool,(Join-Path $paths.Repo 'dist\codexfold-enroll.exe'))) {
+foreach ($path in @($paths.Candidate,$paths.TrayCandidate,$paths.BackupTool,$paths.EnrollCandidate)) {
     if (-not (Test-Path -LiteralPath $path)) { throw "Build the Windows binaries first: $path" }
 }
 if (-not $Apply) {

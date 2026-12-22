@@ -578,6 +578,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				OTHER_CODE_SIGN_FLAGS = "$(inherited) --identifier $(PRODUCT_BUNDLE_IDENTIFIER)";
 				PRODUCT_BUNDLE_IDENTIFIER = "vip.jstar.codexfold.fskitprofileprobe.incident-monitor";
 				REGISTER_APP_GROUPS = YES;
 				SDKROOT = macosx;
@@ -686,6 +687,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				OTHER_CODE_SIGN_FLAGS = "$(inherited) --identifier $(PRODUCT_BUNDLE_IDENTIFIER)";
 				PRODUCT_BUNDLE_IDENTIFIER = "vip.jstar.codexfold.fskitprofileprobe.incident-monitor";
 				REGISTER_APP_GROUPS = YES;
 				SDKROOT = macosx;

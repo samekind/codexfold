@@ -60,6 +60,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: vip.jstar.codexfold.fskitprofileprobe.incident-monitor
+        # A tool has no Info.plist to take its signing identifier from.
+        OTHER_CODE_SIGN_FLAGS: "$(inherited) --identifier $(PRODUCT_BUNDLE_IDENTIFIER)"
         CODE_SIGN_ENTITLEMENTS: CodexFoldFSKit.entitlements
         REGISTER_APP_GROUPS: YES
         SKIP_INSTALL: YES

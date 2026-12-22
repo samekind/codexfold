@@ -5,8 +5,8 @@ param(
 )
 . (Join-Path $PSScriptRoot 'windows-local-common.ps1')
 $paths = Get-LocalFoldPaths $CodexHome $MountDrive
-$candidate = Join-Path $paths.Repo 'dist\codexfold-enroll.exe'
-if (-not (Test-Path -LiteralPath $candidate)) { throw 'Build dist\codexfold-enroll.exe first.' }
+$candidate = $paths.EnrollCandidate
+if (-not (Test-Path -LiteralPath $candidate)) { throw "Not found: $candidate" }
 $resultPath = Join-Path $paths.Repo ('.tmp\enrollment-install-' + [Guid]::NewGuid().ToString('N') + '.json')
 New-Item -ItemType Directory -Path (Split-Path -Parent $resultPath) -Force | Out-Null
 $arguments = 'fs enroll service install --codex-home "'+$paths.Home+'" --mount "'+$paths.Mount+'" --result "'+$resultPath+'"'

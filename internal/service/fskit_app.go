@@ -9,11 +9,17 @@ import (
 const (
 	FSKitAppBundleName         = "CodexFoldFSKit.app"
 	FSKitHostExecutableName    = "CodexFoldFSKit"
-	FSKitHostBundleIdentifier  = "vip.jstar.codexfold.fskitprofileprobe"
 	FSKitModuleBundleName      = "CodexFoldFSKitModule.appex"
-	FSKitModuleIdentifier      = "vip.jstar.codexfold.fskitprofileprobe.module"
-	FSKitAppGroupIdentifier    = "group.vip.jstar.codexfold"
 	FSKitResourceDirectoryName = "native-fskit"
+)
+
+// The identifiers the App and its module are signed with. Apple ties each one
+// to a single developer team, so an App built by anyone else carries different
+// ones; scripts/build-macos.sh links the matching values into the helper.
+var (
+	FSKitHostBundleIdentifier = "vip.jstar.codexfold.fskitprofileprobe"
+	FSKitModuleIdentifier     = "vip.jstar.codexfold.fskitprofileprobe.module"
+	FSKitAppGroupIdentifier   = "group.vip.jstar.codexfold"
 )
 
 func DefaultFSKitAppPath(userHome string) string {

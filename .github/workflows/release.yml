@@ -11,7 +11,9 @@ permissions:
 jobs:
   release:
     name: release
-    runs-on: ubuntu-latest
+    # The Linux programs need at least the C library they are built against, so
+    # build them on the oldest Ubuntu that is still supported.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -31,6 +33,10 @@ jobs:
         run: |
           go test ./... -count=1
           go vet ./...
+      - name: Install the Linux mount headers and the arm64 compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfuse3-dev gcc-aarch64-linux-gnu
       - name: Publish archives and checksums
         uses: goreleaser/goreleaser-action@v7.2.3
         with:

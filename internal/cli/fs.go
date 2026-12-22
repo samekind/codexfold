@@ -1911,7 +1911,7 @@ func defaultNativeFSKitSocket(home string, resourcePath string) string {
 	digest := sha256.Sum256([]byte(filepath.Clean(home)))
 	userHome, err := os.UserHomeDir()
 	if err == nil && runtime.GOOS == "darwin" {
-		return filepath.Join(userHome, "Library", "Containers", "vip.jstar.codexfold.fskitprofileprobe.module", "Data", "tmp", fmt.Sprintf("cf-%s.sock", hex.EncodeToString(digest[:4])))
+		return filepath.Join(userHome, "Library", "Containers", service.FSKitModuleIdentifier, "Data", "tmp", fmt.Sprintf("cf-%s.sock", hex.EncodeToString(digest[:4])))
 	}
 	return filepath.Join("/private/tmp", fmt.Sprintf("codexfold-fskit-%d-%s.sock", os.Getuid(), hex.EncodeToString(digest[:4])))
 }

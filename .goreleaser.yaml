@@ -3,32 +3,80 @@ version: 2
 project_name: codexfold
 
 builds:
-  - id: codexfold
+  # The mount on macOS is the signed App, which scripts/build-macos.sh builds.
+  - id: darwin
     main: ./cmd/codexfold
     binary: codexfold
     env:
       - CGO_ENABLED=0
-    goos:
-      - darwin
-      - linux
-      - windows
-    goarch:
-      - amd64
-      - arm64
-    flags:
+    goos: [darwin]
+    goarch: [amd64, arm64]
+    flags: &flags
       - -trimpath
-    ldflags:
+    ldflags: &ldflags
       - -s -w -X github.com/samekind/codexfold/internal/cli.Version={{ .Version }}
+
+  # libfuse3 is loaded when a mount starts, so everything else keeps working
+  # on a machine without it.
+  - id: linux
+    main: ./cmd/codexfold
+    binary: codexfold
+    env:
+      - CGO_ENABLED=1
+      - CC={{ if eq .Arch "arm64" }}aarch64-linux-gnu-gcc{{ else }}x86_64-linux-gnu-gcc{{ end }}
+    goos: [linux]
+    goarch: [amd64, arm64]
+    tags: [fuse, fuse3]
+    flags: *flags
+    ldflags: *ldflags
+
+  - id: windows
+    main: ./cmd/codexfold
+    binary: codexfold
+    env: &windows_env
+      - CGO_ENABLED=0
+    goos: [windows]
+    goarch: [amd64, arm64]
+    tags: [winfsp]
+    flags: *flags
+    ldflags: *ldflags
+
+  # The same program without a console window, for the folding service.
+  - id: windows-enroll
+    main: ./cmd/codexfold
+    binary: codexfold-enroll
+    env: *windows_env
+    goos: [windows]
+    goarch: [amd64, arm64]
+    tags: [winfsp]
+    flags: *flags
+    ldflags: &windows_gui_ldflags
+      - -s -w -H=windowsgui -X github.com/samekind/codexfold/internal/cli.Version={{ .Version }}
+
+  - id: windows-tray
+    main: ./cmd/codexfold-tray
+    binary: codexfold-tray
+    env: *windows_env
+    goos: [windows]
+    goarch: [amd64, arm64]
+    flags: *flags
+    ldflags: *windows_gui_ldflags
+
+  - id: windows-backup
+    main: ./scripts/windows-full-fixture.go
+    binary: codexfold-home-backup
+    env: *windows_env
+    goos: [windows]
+    goarch: [amd64, arm64]
+    flags: *flags
+    ldflags:
+      - -s -w
 
 archives:
   - id: codexfold
-    formats:
-      - tar.gz
-    format_overrides:
-      - goos: windows
-        formats:
-          - zip
-    name_template: >-
+    ids: [darwin, linux]
+    formats: [tar.gz]
+    name_template: &archive_name >-
       {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_
       {{- if eq .Arch "amd64" }}x86_64
       {{- else }}{{ .Arch }}{{ end }}
@@ -37,6 +85,24 @@ archives:
       - NOTICE
       - README.md
       - CHANGELOG.md
+
+  - id: windows
+    ids: [windows, windows-enroll, windows-tray, windows-backup]
+    formats: [zip]
+    name_template: *archive_name
+    files:
+      - LICENSE
+      - NOTICE
+      - README.md
+      - CHANGELOG.md
+      - docs/windows-preview.md
+      - "*.cmd"
+      - scripts/windows-local-common.ps1
+      - scripts/enable-windows-local.ps1
+      - scripts/enable-windows-enrollment-service.ps1
+      - scripts/launch-windows-local.ps1
+      - scripts/restore-windows-local.ps1
+      - scripts/upgrade-windows-core.ps1
 
 checksum:
   name_template: checksums.txt

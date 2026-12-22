@@ -8,6 +8,9 @@ function Get-LocalFoldPaths {
     }
     $foldHome = [IO.Path]::GetFullPath($CodexHome)
     if (-not (Test-Path -LiteralPath (Join-Path $foldHome 'state_5.sqlite'))) { throw 'Codex state_5.sqlite was not found.' }
+    # A release archive keeps the programs next to the scripts folder; a source
+    # checkout builds them into dist.
+    $programs = if (Test-Path -LiteralPath (Join-Path $repoRoot 'codexfold.exe')) { $repoRoot } else { Join-Path $repoRoot 'dist' }
     [PSCustomObject]@{
         Home = $foldHome
         Store = Join-Path $foldHome 'fold-store'
@@ -17,9 +20,10 @@ function Get-LocalFoldPaths {
         Tray = Join-Path $env:ProgramFiles 'CodexFold\codexfold-tray.exe'
         Definition = Join-Path $env:ProgramData 'CodexFold\service.json'
         Logs = Join-Path $env:ProgramData 'CodexFold\logs'
-        Candidate = Join-Path $repoRoot 'dist\codexfold.exe'
-        TrayCandidate = Join-Path $repoRoot 'dist\codexfold-tray.exe'
-        BackupTool = Join-Path $repoRoot 'dist\codexfold-home-backup.exe'
+        Candidate = Join-Path $programs 'codexfold.exe'
+        TrayCandidate = Join-Path $programs 'codexfold-tray.exe'
+        BackupTool = Join-Path $programs 'codexfold-home-backup.exe'
+        EnrollCandidate = Join-Path $programs 'codexfold-enroll.exe'
         BackupBase = Join-Path $env:LOCALAPPDATA 'CodexFold\backups'
         Repo = $repoRoot
     }

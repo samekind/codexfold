@@ -958,7 +958,7 @@ func validateFSKitApp(ctx context.Context, appPath string) error {
 			return commandOutputError("read FSKit bundle identity", output, err)
 		}
 		if strings.TrimSpace(string(output)) != check.want {
-			return fmt.Errorf("FSKit bundle identifier=%q expected=%q", strings.TrimSpace(string(output)), check.want)
+			return fmt.Errorf("FSKit bundle identifier=%q expected=%q; build the App and this helper together with scripts/build-macos.sh", strings.TrimSpace(string(output)), check.want)
 		}
 	}
 	if output, err := exec.CommandContext(ctx, "/usr/bin/codesign", "--verify", "--deep", "--strict", "--verbose=2", appPath).CombinedOutput(); err != nil {
