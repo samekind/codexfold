@@ -1380,6 +1380,7 @@ func newFSServeCommand() *cobra.Command {
 			// changed; see managedReloadGate.
 			periodicLoad := func() error {
 				if fingerprint, err := managedReloadFingerprintOf(store, filesystem.NamespaceVersion()); err == nil && reloadGate.skip(fingerprint) {
+					managedStatus.Unchanged()
 					return nil
 				}
 				return load()

@@ -37,6 +37,8 @@ pre-1.0, so a minor version may contain compatibility changes.
   in one week came while files were being served normally. Running out of time
   now counts only after ten seconds in a row, time asleep does not count, and
   the supervisor runs at normal priority.
+- "Background session refresh is taking longer than usual" on an idle service. A
+  check that finds nothing to refresh now counts as a completed one.
 
 ### Changed
 

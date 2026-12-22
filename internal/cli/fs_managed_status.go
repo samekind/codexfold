@@ -260,6 +260,19 @@ func (r *managedStatusReporter) Observe(observation managedReloadObservation) {
 	}
 }
 
+// Unchanged records that a periodic check found nothing to refresh, so the last
+// observation still holds. Without it an idle service looks stalled.
+func (r *managedStatusReporter) Unchanged() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.hasObserved {
+		r.lastObservedAt = r.now()
+	}
+}
+
 // Heartbeat advances durable status causality without rescanning thousands of
 // managed sessions merely to prove that this reporter is still alive.
 func (r *managedStatusReporter) Heartbeat() {

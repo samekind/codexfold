@@ -254,6 +254,28 @@ func TestManagedStatusHeartbeatDoesNotInventFailureForSlowReload(t *testing.T) {
 	}
 }
 
+func TestManagedStatusIdleServiceDoesNotReportASlowRefresh(t *testing.T) {
+	reporter := newManagedStatusReporterForStore("", "/store", "/mount", "/resource", nil)
+	now := time.Unix(100, 0)
+	reporter.now = func() time.Time { return now }
+	var snapshot fskitstatus.Snapshot
+	reporter.publish = func(s fskitstatus.Snapshot) { snapshot = s }
+	reporter.Observe(managedReloadObservation{Sequence: 1, ManagedSessions: 7})
+	for range 10 {
+		now = now.Add(managedObservationStallDeadline / 2)
+		reporter.Unchanged()
+		reporter.Heartbeat()
+		if snapshot.State != "healthy" || snapshot.Detail != "" {
+			t.Fatalf("idle service reported a slow refresh: %+v", snapshot)
+		}
+	}
+	now = now.Add(managedObservationStallDeadline + time.Second)
+	reporter.Heartbeat()
+	if snapshot.Detail == "" {
+		t.Fatal("a check that stopped running was not reported")
+	}
+}
+
 func TestManagedStatusSlowRefreshKeepsActualFailureUntilObservedRecovery(t *testing.T) {
 	reporter := newManagedStatusReporterForStore("", "/store", "/mount", "/resource", nil)
 	now := time.Unix(100, 0)
