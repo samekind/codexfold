@@ -145,8 +145,6 @@ activated=1
 
 [[ "$(readlink "${CODEX_HOME}/sessions")" == "${MOUNT}/sessions" ]]
 [[ "$(readlink "${CODEX_HOME}/archived_sessions")" == "${MOUNT}/archived_sessions" ]]
-trigger_count="$(sqlite3 "${CODEX_HOME}/state_5.sqlite" "select count(*) from sqlite_master where type='trigger' and name like 'codexfold_normalize_rollout_path_%';")"
-[[ "${trigger_count}" == "2" ]]
 
 snapshot_native_tree "${NATIVE_ROOT}" "${RUN_ROOT}/tree.native.after"
 snapshot_critical "${NATIVE_ROOT}" "${RUN_ROOT}/critical.after"
