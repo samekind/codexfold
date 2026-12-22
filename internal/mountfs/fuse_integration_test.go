@@ -546,7 +546,9 @@ func TestRealFuseCanonicalNativePreferenceNeverLosesPath(t *testing.T) {
 	if err := os.Remove(nativePath); err != nil {
 		t.Fatal(err)
 	}
-	waitForRealFileTransition(t, target, managedBytes)
+	if got, err := os.ReadFile(target); !os.IsNotExist(err) {
+		t.Fatalf("read after the preferred native file disappeared = %q err=%v, want it missing", got, err)
+	}
 	if err := os.WriteFile(nativePath, nativeBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}

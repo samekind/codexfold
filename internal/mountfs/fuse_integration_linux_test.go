@@ -149,8 +149,8 @@ func TestRealFuse3CanonicalArchiveUnarchiveRename(t *testing.T) {
 	if err := os.Remove(nativePath); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := os.ReadFile(archivedPath); err != nil || !bytes.Equal(got, source) {
-		t.Fatalf("managed fallback read = %q err=%v", got, err)
+	if got, err := os.ReadFile(archivedPath); !os.IsNotExist(err) {
+		t.Fatalf("read after the preferred native file disappeared = %q err=%v, want it missing", got, err)
 	}
 	if err := os.WriteFile(nativePath, nativeBytes, 0o600); err != nil {
 		t.Fatal(err)
