@@ -3,16 +3,13 @@ package pack
 import (
 	"bufio"
 	"context"
-	"database/sql"
 	"encoding/binary"
-	"errors"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"sort"
 
-	"github.com/samekind/codexfold/internal/fold"
 	"github.com/samekind/codexfold/internal/storage"
 )
 
@@ -46,7 +43,7 @@ const (
 
 // packFileUsage attributes the live blocks of the next generation to the
 // previous pack files that hold them.
-func packFileUsage(ctx context.Context, store string, refs *sql.DB, previous *Resolver, blockBytes int64) (map[string]*packUsage, error) {
+func packFileUsage(ctx context.Context, looseSet map[string]int64, refs *referenceIndex, previous *Resolver, blockBytes int64) (map[string]*packUsage, error) {
 	sizes, err := resolverPackSizes(previous.packs)
 	if err != nil {
 		return nil, err
@@ -55,28 +52,16 @@ func packFileUsage(ctx context.Context, store string, refs *sql.DB, previous *Re
 	for name, size := range sizes {
 		usage[name] = &packUsage{size: size}
 	}
-	rows, err := refs.QueryContext(ctx, `select digest,raw_bytes from pack_references order by digest`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	objects := fold.NewObjectStore(store)
+	rows := refs.rows(ctx)
+	packed := newPreviousObjects(previous)
 	for rows.Next() {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		var digest string
-		var size int64
-		if err := rows.Scan(&digest, &size); err != nil {
-			return nil, err
-		}
+		ref := rows.Ref()
+		digest, size := ref.SHA256, ref.RawBytes
 		// Build re-encodes a loose object instead of reusing its packed copy.
-		if _, err := os.Lstat(objects.ObjectPath(digest)); err == nil {
+		if _, ok := looseSet[digest]; ok {
 			continue
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
 		}
-		object, found, err := previous.lookupObject(digest)
+		object, found, err := packed.lookup(digest)
 		if err != nil {
 			return nil, err
 		}

@@ -149,6 +149,59 @@ type generationEntry struct {
 
 const packGCStagingDirectoryName = ".gc-staging"
 
+// packGCRemovingDirectoryName is what a staged generation is called once its
+// removal is final, so that an interrupted removal can be told from one that
+// was still being checked.
+const packGCRemovingDirectoryName = ".removing"
+
+// RecoverStagedPackGenerations finishes what a killed collection left in
+// packs/.gc-staging: a generation whose removal was final is removed, one that
+// was still being checked goes back to its place. The caller holds the
+// "objects" lock, which every collection holds while a generation is staged.
+func RecoverStagedPackGenerations(store string) error {
+	packs := filepath.Join(cleanAbsolutePath(store), "packs")
+	staging := filepath.Join(packs, packGCStagingDirectoryName)
+	if info, err := os.Lstat(staging); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	} else if !info.IsDir() {
+		return errors.New("pack generation staging is not a plain directory")
+	}
+	tokens, err := os.ReadDir(staging)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, token := range tokens {
+		if !token.IsDir() {
+			continue
+		}
+		directory := filepath.Join(staging, token.Name())
+		entries, err := os.ReadDir(directory)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, entry := range entries {
+			path := filepath.Join(directory, entry.Name())
+			switch {
+			case !entry.IsDir():
+			case entry.Name() == packGCRemovingDirectoryName:
+				errs = append(errs, os.RemoveAll(path))
+			case strings.HasPrefix(entry.Name(), "gen-"):
+				target := filepath.Join(packs, entry.Name())
+				if _, err := os.Lstat(target); errors.Is(err, os.ErrNotExist) {
+					errs = append(errs, os.Rename(path, target))
+				}
+			}
+		}
+		_ = os.Remove(directory)
+	}
+	_ = os.Remove(staging)
+	return errors.Join(errs...)
+}
+
 func Collect(ctx context.Context, options GCOptions) (StorageGCResult, error) {
 	if options.StoreDir == "" {
 		return StorageGCResult{}, errors.New("storage GC store directory is required")
@@ -172,12 +225,12 @@ func Collect(ctx context.Context, options GCOptions) (StorageGCResult, error) {
 		options.Now = time.Now
 	}
 	store := cleanAbsolutePath(options.StoreDir)
-	before, err := Scan(ctx, Options{StoreDir: store, AllowMetadataIssues: true})
+	before, err := Scan(ctx, Options{StoreDir: store, AllowMetadataIssues: true, ManifestCache: SharedManifestCache(store)})
 	if err != nil {
 		return StorageGCResult{}, err
 	}
 	result := StorageGCResult{StoreDir: store, DryRun: !options.Apply, Before: before, After: before}
-	metadata, exists, err := prepareScanner(ctx, Options{StoreDir: store, AllowMetadataIssues: true})
+	metadata, exists, err := prepareScanner(ctx, Options{StoreDir: store, AllowMetadataIssues: true, ManifestCache: SharedManifestCache(store)})
 	if err != nil {
 		return StorageGCResult{}, err
 	}
@@ -342,6 +395,15 @@ func Collect(ctx context.Context, options GCOptions) (StorageGCResult, error) {
 				return result, err
 			}
 		}
+		if stagedPack != nil {
+			final := filepath.Join(filepath.Dir(removalPath), packGCRemovingDirectoryName)
+			if err := os.Rename(removalPath, final); err != nil {
+				restoreErr := restoreStagedPackGeneration(store, candidate, *stagedPack)
+				_ = unlock()
+				return result, errors.Join(fmt.Errorf("finalize pack generation removal: %w", err), restoreErr)
+			}
+			removalPath = final
+		}
 		if err := os.RemoveAll(removalPath); err != nil {
 			_ = unlock()
 			return result, fmt.Errorf("remove storage GC candidate %s: %w", removalPath, err)
@@ -358,7 +420,7 @@ func Collect(ctx context.Context, options GCOptions) (StorageGCResult, error) {
 		result.RemovedCount++
 		result.RemovedApparentBytes += candidate.ApparentBytes
 	}
-	after, err := Scan(ctx, Options{StoreDir: store, AllowMetadataIssues: true})
+	after, err := Scan(ctx, Options{StoreDir: store, AllowMetadataIssues: true, ManifestCache: SharedManifestCache(store)})
 	if err != nil {
 		return result, err
 	}
@@ -853,7 +915,7 @@ func (b *gcBuilder) discoverTemporaryFiles() error {
 }
 
 func (b *gcBuilder) revalidate(candidate GCCandidate) (bool, error) {
-	fresh, exists, err := prepareScanner(b.ctx, Options{StoreDir: b.scanner.store})
+	fresh, exists, err := prepareScanner(b.ctx, Options{StoreDir: b.scanner.store, ManifestCache: SharedManifestCache(b.scanner.store)})
 	if err != nil {
 		return false, fmt.Errorf("refresh storage GC deletion proof: %w", err)
 	}
@@ -1153,6 +1215,41 @@ func validateExactRemovalProof(ctx context.Context, candidate GCCandidate, proof
 	return nil
 }
 
+// hashStableFile hashes the file at path and refuses one that changes meanwhile.
+func hashStableFile(ctx context.Context, path string, info os.FileInfo) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	opened, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return "", err
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) || opened.Size() != info.Size() {
+		_ = file.Close()
+		return "", errors.New("exact deletion candidate changed while opening a file")
+	}
+	contentHash := sha256.New()
+	bytesRead, copyErr := CopyContext(ctx, contentHash, file)
+	after, statErr := file.Stat()
+	closeErr := file.Close()
+	if err := errors.Join(copyErr, statErr, closeErr); err != nil {
+		return "", err
+	}
+	if bytesRead != info.Size() || !os.SameFile(opened, after) || after.Size() != opened.Size() || !after.ModTime().Equal(opened.ModTime()) {
+		return "", errors.New("exact deletion candidate changed while hashing a file")
+	}
+	current, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !current.Mode().IsRegular() || !os.SameFile(opened, current) || current.Size() != opened.Size() || !current.ModTime().Equal(opened.ModTime()) {
+		return "", errors.New("exact deletion candidate changed after hashing a file")
+	}
+	return hex.EncodeToString(contentHash.Sum(nil)), nil
+}
+
 func exactCandidateTreeIdentity(ctx context.Context, root string) (int, int64, string, error) {
 	root = cleanAbsolutePath(root)
 	rootInfo, err := os.Lstat(root)
@@ -1188,37 +1285,11 @@ func exactCandidateTreeIdentity(ctx context.Context, root string) (int, int64, s
 		case info.Mode().IsRegular():
 			record.Kind = "regular"
 			record.Bytes = info.Size()
-			file, err := os.Open(path)
+			digest, err := DigestOnce(ctx, path, func() (string, error) { return hashStableFile(ctx, path, info) })
 			if err != nil {
 				return err
 			}
-			opened, err := file.Stat()
-			if err != nil {
-				_ = file.Close()
-				return err
-			}
-			if !opened.Mode().IsRegular() || !os.SameFile(info, opened) || opened.Size() != info.Size() {
-				_ = file.Close()
-				return errors.New("exact deletion candidate changed while opening a file")
-			}
-			contentHash := sha256.New()
-			bytesRead, copyErr := CopyContext(ctx, contentHash, file)
-			after, statErr := file.Stat()
-			closeErr := file.Close()
-			if err := errors.Join(copyErr, statErr, closeErr); err != nil {
-				return err
-			}
-			if bytesRead != info.Size() || !os.SameFile(opened, after) || after.Size() != opened.Size() || !after.ModTime().Equal(opened.ModTime()) {
-				return errors.New("exact deletion candidate changed while hashing a file")
-			}
-			current, err := os.Lstat(path)
-			if err != nil || !current.Mode().IsRegular() || !os.SameFile(opened, current) || current.Size() != opened.Size() || !current.ModTime().Equal(opened.ModTime()) {
-				if err != nil {
-					return err
-				}
-				return errors.New("exact deletion candidate changed after hashing a file")
-			}
-			record.SHA256 = hex.EncodeToString(contentHash.Sum(nil))
+			record.SHA256 = digest
 			files++
 			var overflow bool
 			apparentBytes, overflow = addInt64(apparentBytes, info.Size())

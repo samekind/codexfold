@@ -59,7 +59,7 @@ func (g *OnceInventoryGuard) Check(ctx context.Context, projection Projection) (
 	}
 	g.mu.Lock()
 	if !g.loaded {
-		inventory, scanErr := Scan(ctx, Options{StoreDir: store, AllowMetadataIssues: true})
+		inventory, scanErr := Scan(ctx, Options{StoreDir: store, AllowMetadataIssues: true, ManifestCache: SharedManifestCache(store)})
 		if scanErr != nil {
 			g.mu.Unlock()
 			return Assessment{}, scanErr
@@ -202,7 +202,7 @@ func (g Guard) Check(ctx context.Context, projection Projection) (Assessment, er
 	if err != nil {
 		return Assessment{}, err
 	}
-	inventory, err := Scan(ctx, Options{StoreDir: store, AllowMetadataIssues: true})
+	inventory, err := Scan(ctx, Options{StoreDir: store, AllowMetadataIssues: true, ManifestCache: SharedManifestCache(store)})
 	if err != nil {
 		return Assessment{}, err
 	}

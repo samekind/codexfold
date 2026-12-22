@@ -44,7 +44,7 @@ type ManagedSessionDeletionGuard struct {
 var ErrManagedSessionBusy = errors.New("managed session is busy")
 
 func ManagedSessionReferences(ctx context.Context, storeDir string) ([]ManagedSessionReference, error) {
-	s, exists, err := prepareScanner(ctx, Options{StoreDir: storeDir})
+	s, exists, err := prepareScanner(ctx, Options{StoreDir: storeDir, ManifestCache: SharedManifestCache(storeDir)})
 	if err != nil {
 		return nil, err
 	}
@@ -297,7 +297,7 @@ var reloadManagedSessionReferences = ManagedSessionReferences
 // AcquireManagedSessionDeletionGuard reloads every managed state and current
 // manifest, then holds writer locks so that proof stays valid until Close.
 func AcquireManagedSessionDeletionGuard(ctx context.Context, storeDir string) (result *ManagedSessionDeletionGuard, runErr error) {
-	s, exists, err := prepareScanner(ctx, Options{StoreDir: storeDir})
+	s, exists, err := prepareScanner(ctx, Options{StoreDir: storeDir, ManifestCache: SharedManifestCache(storeDir)})
 	if err != nil {
 		return nil, err
 	}

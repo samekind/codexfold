@@ -20,6 +20,12 @@ import (
 	"github.com/samekind/codexfold/internal/storage"
 )
 
+// managedSessionRecheckInterval spaces out the check that no session appeared
+// or changed, which looks at several files of every session. The guard holds
+// every writer's lock, and an object is only removed once its packed copy has
+// been compared, so nothing is lost between two checks.
+const managedSessionRecheckInterval = 250 * time.Millisecond
+
 type RetireLooseOptions struct {
 	Apply        bool
 	BeforeRemove func(string) error
@@ -62,7 +68,7 @@ func RetireLoose(ctx context.Context, storeDir string, options RetireLooseOption
 		return RetireLooseResult{}, err
 	}
 	defer lock.Close()
-	before, err := storage.Scan(ctx, storage.Options{StoreDir: storeDir, AllowMetadataIssues: true})
+	before, err := storage.Scan(ctx, storage.Options{StoreDir: storeDir, AllowMetadataIssues: true, ManifestCache: storage.SharedManifestCache(storeDir)})
 	if err != nil {
 		return RetireLooseResult{}, err
 	}
@@ -77,7 +83,7 @@ func RetireLoose(ctx context.Context, storeDir string, options RetireLooseOption
 	}
 	result.VerificationWorkers = workers
 	result.Generation = resolver.Generation()
-	packReport, err := Doctor(ctx, storeDir)
+	packReport, proof, err := proveCurrent(ctx, storeDir)
 	if err != nil {
 		return RetireLooseResult{}, err
 	}
@@ -85,21 +91,26 @@ func RetireLoose(ctx context.Context, storeDir string, options RetireLooseOption
 		return RetireLooseResult{}, fmt.Errorf("refusing loose retirement: pack doctor reported %d issue(s)", packReport.IssueCount)
 	}
 	result.PackManifestCount = packReport.ManifestCount
-	// Pack.Doctor already reconstructs and hashes every object and every live
-	// manifest from this exact resolver. Repeating Fold.Doctor with the same
-	// resolver reads the whole corpus again without adding an independent data
-	// source. The inventory above separately checks managed-state references.
+	// The proof covers every object and every live manifest of this exact
+	// generation, read back from the pack alone. Each loose object below is
+	// still compared with its packed copy right before it is removed.
 	if packReport.VerifiedManifestCount != packReport.ManifestCount {
 		return RetireLooseResult{}, errors.New("refusing loose retirement: pack-only manifest verification is incomplete")
 	}
 	result.VerifiedManifestCount = packReport.VerifiedManifestCount
-	if _, err := verifyManagedSessionManifests(ctx, resolver, guard.References); err != nil {
+	if proof != nil {
+		err = proof.coversReferences(storeDir, guard.References)
+	} else {
+		_, err = verifyManagedSessionManifests(ctx, resolver, guard.References)
+	}
+	if err != nil {
 		return RetireLooseResult{}, err
 	}
 	objectRoot := filepath.Join(storeDir, "objects")
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var serial sync.Mutex
+	var managedCheckedAt time.Time
 	process := func(path string, entry fs.DirEntry) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -157,12 +168,15 @@ func RetireLoose(ctx context.Context, storeDir string, options RetireLooseOption
 		if current != resolver.Generation() {
 			return fmt.Errorf("refusing loose retirement: pack CURRENT changed from %s to %s", resolver.Generation(), current)
 		}
-		managed, err := guard.Refresh(ctx, storeDir)
-		if err != nil {
-			return fmt.Errorf("refresh managed-session deletion proof: %w", err)
-		}
-		if len(managed) != len(guard.References) {
-			return errors.New("managed-session deletion proof changed before loose retirement")
+		if time.Since(managedCheckedAt) >= managedSessionRecheckInterval {
+			managed, err := guard.Refresh(ctx, storeDir)
+			if err != nil {
+				return fmt.Errorf("refresh managed-session deletion proof: %w", err)
+			}
+			if len(managed) != len(guard.References) {
+				return errors.New("managed-session deletion proof changed before loose retirement")
+			}
+			managedCheckedAt = time.Now()
 		}
 		finalIdentity, err := fold.CaptureLooseObjectIdentity(path, digest, packedObject.RawBytes)
 		if err != nil {
@@ -230,7 +244,7 @@ func RetireLoose(ctx context.Context, storeDir string, options RetireLooseOption
 	if !options.Apply {
 		return result, nil
 	}
-	after, err := storage.Scan(ctx, storage.Options{StoreDir: storeDir, AllowMetadataIssues: true})
+	after, err := storage.Scan(ctx, storage.Options{StoreDir: storeDir, AllowMetadataIssues: true, ManifestCache: storage.SharedManifestCache(storeDir)})
 	if err != nil {
 		return RetireLooseResult{}, err
 	}

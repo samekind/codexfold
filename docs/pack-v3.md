@@ -58,9 +58,11 @@ place. See [the optimization validation](optimization-pass-2026-09-13.md).
 ## Loose retirement gate
 
 `codexfold pack retire-loose` is dry-run by default. `--apply` removes only
-loose objects present in the current generation, and only after both the pack
-doctor and a pack-only fold doctor reconstruct every current manifest without
-issues. Pack build, fold writes, and retirement share the same cross-process
+loose objects present in the current generation, and only after every object and
+every current manifest has been read back from that generation without issues.
+Files that an earlier step read back and that have not changed since are not
+read again; each loose object is still compared with its packed copy right
+before it is removed. Pack build, fold writes, and retirement share the same cross-process
 operation lock.
 
 Retirement is restart-safe: deletion is idempotent, the immutable pack remains

@@ -267,27 +267,26 @@ fall back to stale launch arguments.
 Each automatic cycle is strictly serialized:
 
 ```text
-fold (one selected session at a time)
+fold (one selected file at a time, published by the daemon as it finishes)
 -> pack build
--> pack doctor
--> migrate (one selected session at a time)
--> fold doctor
+-> pack doctor --new-only
+-> storage health check
+-> retire proven native snapshots, pack retire-loose, storage GC
 ```
 
-The cycle may be cancelled by disabling the policy while an operation is in
-flight; the current child command receives the cancellation context and the
-status file reports the stopped/retry state. For `N` selected sessions, the GUI
-progress denominator is the actual `2N+3` child commands: `N` folds, one pack
-build, one pack doctor, `N` migrations, and one final fold doctor. Empty batches
-publish no invented work, and progress cannot reach 100% until the final fold
-doctor succeeds. This is command progress, not byte-level progress for a large
-JSONL file.
+Every step checks what it relies on, but reads back only what no earlier step
+has: `<store>/service/cache/pack-proof.json` names the files of the current
+generation that already matched, by file, size and modification time. A missing
+or stale record means a full read, so deleting it is always safe. `pack doctor`
+and `doctor` without flags ignore it and read everything. `--reread-bytes`
+rereads the files checked longest ago, a little per cycle.
 
-Automatic enrollment never runs `fs retire-native --apply`, `pack retire-loose
---apply`, or storage GC. Those operations remain explicit maintenance commands
-with their own retention and deletion proofs. A manual `fs enroll apply` keeps
-the existing explicit maintenance behavior, but its command output and evidence
-must be reviewed separately from the background GUI loop.
+The heavy steps run as child processes at low CPU and disk priority with two
+threads. The daemon itself is never lowered, because it also serves files.
+Turning the policy off while a step runs sends the child SIGTERM and kills it
+after 10 seconds. A stopped fold removes the objects it wrote, and a stopped
+build's partial generation is removed. A fold or a pack build is stopped the
+same way when free space falls below half the store's free-space reserve.
 
 ## Native FSKit Probe and Host Cleanup Boundaries
 

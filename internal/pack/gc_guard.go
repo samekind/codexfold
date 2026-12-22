@@ -283,6 +283,10 @@ func (g *generationRemovalGuard) revalidateSurvivingStorage(ctx context.Context)
 
 // proveSurvivingStorage reads back every manifest, and every managed session's
 // exact manifest, from loose objects and the current pack alone.
+//
+// What earlier steps already read back from the current pack is not read again.
+// Manifests it does not carry alone yet are rebuilt with the loose objects. A
+// damaged pack voids all of that, and everything is rebuilt from its bytes.
 func proveSurvivingStorage(ctx context.Context, storeDir string, reader survivingObjectReader) error {
 	if survivalProofRuns != nil {
 		survivalProofRuns()
@@ -290,6 +294,31 @@ func proveSurvivingStorage(ctx context.Context, storeDir string, reader survivin
 	references, err := storage.ManagedSessionReferences(ctx, storeDir)
 	if err != nil {
 		return fmt.Errorf("load managed session references: %w", err)
+	}
+	_, proof, err := proveCurrent(ctx, storeDir)
+	if err != nil {
+		return fmt.Errorf("verify current pack bytes: %w", err)
+	}
+	if proof != nil && !proof.incomplete {
+		err := fold.WalkManifestPaths(storeDir, func(path string) error {
+			name, err := recoveryManifestName(storeDir, path)
+			if err != nil {
+				return err
+			}
+			if _, ok := proof.Manifests[name]; ok {
+				return nil
+			}
+			proven, err := proveManifest(ctx, reader, path)
+			if err != nil {
+				return fmt.Errorf("surviving storage cannot reconstruct manifest %s: %w", path, err)
+			}
+			proof.Manifests[name] = proven
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		return proof.coversReferences(storeDir, references)
 	}
 	report, err := fold.DoctorWithOptions(ctx, storeDir, fold.DoctorOptions{Reader: reader})
 	if err != nil {
@@ -343,7 +372,7 @@ func (g *generationRemovalGuard) validateStagedCandidate(candidate storage.GCCan
 
 func validatePackGenerationRemovalOwnership(ctx context.Context, candidate storage.GCCandidate, expectedStoreID string) error {
 	directory := filepath.Clean(candidate.Path)
-	marker, err := readPublishedGeneration(directory)
+	marker, err := readPublishedGenerationContext(ctx, directory)
 	if err != nil {
 		return fmt.Errorf("pack generation has no exact publication identity: %w", err)
 	}
@@ -379,7 +408,7 @@ func validatePackGenerationRemovalOwnership(ctx context.Context, candidate stora
 		if filepath.Base(name) != name {
 			return fmt.Errorf("pack generation owns a nested runtime file: %s", name)
 		}
-		if err := verifyRecoveryDiskFile(ctx, root, name, identity); err != nil {
+		if err := verifyRecoveryDiskFileOnce(ctx, root, directory, identity); err != nil {
 			return fmt.Errorf("verify exact pack generation file %s: %w", name, err)
 		}
 	}

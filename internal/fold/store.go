@@ -32,6 +32,7 @@ type ObjectStore struct {
 	objects     map[string]cachedObject
 	pending     map[string]struct{}
 	pendingDirs map[string]struct{}
+	created     []string // written by this store, for DiscardCreated
 }
 
 type LooseObjectIdentity struct {
@@ -183,9 +184,21 @@ func (s *ObjectStore) Put(data []byte, apply bool) (ObjectRef, bool, error) {
 		return ObjectRef{}, false, fmt.Errorf("commit object: %w", err)
 	}
 	s.objects[digest] = cachedObject{ref: ref, persisted: true}
+	s.created = append(s.created, path)
 	s.pending[path] = struct{}{}
 	s.pendingDirs[filepath.Dir(path)] = struct{}{}
 	return ref, false, nil
+}
+
+// DiscardCreated removes the objects this store wrote. A fold that stops before
+// its manifest exists calls it while it still holds the objects lock, so no
+// other manifest can have come to rely on them; otherwise they would keep
+// their space until the same content is folded again.
+func (s *ObjectStore) DiscardCreated() {
+	for _, path := range s.created {
+		_ = os.Remove(path)
+	}
+	s.created = nil
 }
 
 func (s *ObjectStore) SyncPending(ctx context.Context) error {

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/samekind/codexfold/internal/codex"
 	"github.com/samekind/codexfold/internal/pack"
@@ -13,6 +14,7 @@ func newPackCommand() *cobra.Command {
 	command.AddCommand(newPackBuildCommand())
 	command.AddCommand(newPackDoctorCommand())
 	command.AddCommand(newPackRetireLooseCommand())
+	command.AddCommand(newPackCollectCommand())
 	return command
 }
 
@@ -84,10 +86,16 @@ func newPackBuildCommand() *cobra.Command {
 	return command
 }
 
+// packRereadAge is how long a pack file counts as checked before a folding
+// cycle rereads it.
+const packRereadAge = 30 * 24 * time.Hour
+
 func newPackDoctorCommand() *cobra.Command {
 	var codexHome string
 	var storeDir string
 	var jsonOutput bool
+	var newOnly bool
+	var rereadBytes int64
 	command := &cobra.Command{
 		Use:   "doctor",
 		Short: "Verify packed objects and complete manifest reconstruction",
@@ -97,9 +105,23 @@ func newPackDoctorCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			result, err := pack.Doctor(command.Context(), resolveFoldStore(home, storeDir))
+			verify := pack.Doctor
+			if newOnly {
+				verify = pack.ProveCurrent
+			}
+			store := resolveFoldStore(home, storeDir)
+			result, err := verify(command.Context(), store)
 			if err != nil {
 				return err
+			}
+			if newOnly && rereadBytes > 0 {
+				if _, err := pack.ScrubProven(command.Context(), store, packRereadAge, rereadBytes); err != nil {
+					return err
+				}
+			}
+			if newOnly && result.IssueCount != 0 {
+				// A folding cycle acts on the exit status alone.
+				return fmt.Errorf("pack doctor reported %d issue(s): %s", result.IssueCount, result.Issues[0].Message)
 			}
 			if jsonOutput {
 				return writeJSON(command, result)
@@ -110,6 +132,8 @@ func newPackDoctorCommand() *cobra.Command {
 	}
 	command.Flags().StringVar(&codexHome, "codex-home", "", "Codex home directory; defaults to CODEX_HOME or ~/.codex")
 	command.Flags().StringVar(&storeDir, "store", "", "Fold store directory; defaults to <codex-home>/fold-store")
+	command.Flags().Int64Var(&rereadBytes, "reread-bytes", 0, "With --new-only, also reread about this many bytes that were last checked a month ago")
+	command.Flags().BoolVar(&newOnly, "new-only", false, "Read back only what no earlier check proved, and fail when something is damaged")
 	command.Flags().BoolVar(&jsonOutput, "json", false, "Emit JSON output")
 	return command
 }

@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 
 	"github.com/samekind/codexfold/internal/fold"
 )
@@ -60,39 +59,16 @@ func Doctor(ctx context.Context, storeDir string) (DoctorResult, error) {
 		}
 		// A bounded physical-order window reduces pack switches without a
 		// corpus-sized object map or reordering a session's reconstruction.
-		sort.Slice(batch, func(i, j int) bool {
-			if len(batch[i].Blocks) == 0 || len(batch[j].Blocks) == 0 {
-				if len(batch[i].Blocks) != len(batch[j].Blocks) {
-					return len(batch[i].Blocks) == 0
-				}
-				return batch[i].SHA256 < batch[j].SHA256
-			}
-			a, b := batch[i].Blocks[0], batch[j].Blocks[0]
-			if a.Pack != b.Pack {
-				return a.Pack < b.Pack
-			}
-			return a.PackOffset < b.PackOffset
-		})
+		sortByPackOffset(batch)
 		for _, object := range batch {
-			hasher := sha256.New()
-			stream := &objectStream{ctx: ctx, resolver: resolver, ref: fold.ObjectRef{SHA256: object.SHA256, RawBytes: object.RawBytes}, object: object}
-			var readErr error
-			var offset int64
-			if readErr == nil {
-				offset, readErr = io.CopyBuffer(hasher, stream, buffer)
-				readErr = errors.Join(readErr, stream.Close())
+			if err := verifyObject(ctx, resolver, object, buffer); err != nil {
+				if ctx.Err() != nil {
+					return DoctorResult{}, ctx.Err()
+				}
+				result.Issues = append(result.Issues, DoctorIssue{ObjectSHA256: object.SHA256, Message: err.Error()})
+				continue
 			}
-			failed := readErr != nil
-			if failed {
-				result.Issues = append(result.Issues, DoctorIssue{ObjectSHA256: object.SHA256, Message: readErr.Error()})
-			}
-			if !failed && (offset != object.RawBytes || hex.EncodeToString(hasher.Sum(nil)) != object.SHA256) {
-				result.Issues = append(result.Issues, DoctorIssue{ObjectSHA256: object.SHA256, Message: fmt.Sprintf("object reconstruction mismatch at %d of %d bytes", offset, object.RawBytes)})
-				failed = true
-			}
-			if !failed {
-				result.VerifiedCount++
-			}
+			result.VerifiedCount++
 		}
 	}
 	if err := verifyPackedManifests(ctx, storeDir, resolver, &result); err != nil {
@@ -188,29 +164,17 @@ func verifyGeneration(ctx context.Context, directory string) error {
 		return err
 	}
 	defer resolver.Close()
+	buffer := make([]byte, 128<<10)
 	for position := int64(0); position < resolver.ObjectCount(); position++ {
 		object, err := resolver.objectAt(position)
 		if err != nil {
 			return err
 		}
-		hasher := sha256.New()
-		buffer := make([]byte, 128<<10)
-		var offset int64
-		for offset < object.RawBytes {
-			n, readErr := resolver.ReadAt(ctx, fold.ObjectRef{SHA256: object.SHA256, RawBytes: object.RawBytes}, buffer, offset)
-			if n > 0 {
-				_, _ = hasher.Write(buffer[:n])
-				offset += int64(n)
-			}
-			if readErr != nil && !errors.Is(readErr, io.EOF) {
-				return readErr
-			}
-			if n == 0 {
-				break
-			}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if offset != object.RawBytes || hex.EncodeToString(hasher.Sum(nil)) != object.SHA256 {
-			return fmt.Errorf("packed object %s verification failed", object.SHA256)
+		if err := verifyObject(ctx, resolver, object, buffer); err != nil {
+			return fmt.Errorf("packed object %s verification failed: %w", object.SHA256, err)
 		}
 	}
 	return nil

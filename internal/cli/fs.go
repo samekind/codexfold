@@ -1405,7 +1405,7 @@ func newFSServeCommand() *cobra.Command {
 					return storage.StorageGCResult{}, false, ctx.Err()
 				case <-time.After(startupStorageMaintenanceDelay):
 				}
-				return startupStorageGC(ctx, store)
+				return serviceStartupStorageGC(ctx, store)
 			})
 			var storageStatusDone <-chan struct{}
 			var activityCounter *mountfs.IOActivityCounter
@@ -3424,15 +3424,10 @@ func startupStorageGC(ctx context.Context, store string) (storage.StorageGCResul
 	if !hasPotentialStartupPackGCCandidate(store) {
 		return storage.StorageGCResult{}, false, nil
 	}
-	if err := requireStorageHealth(ctx, store); err != nil {
-		return storage.StorageGCResult{}, false, nil
+	if err := requireEnrollmentStorageHealth(ctx, store); err != nil {
+		return storage.StorageGCResult{}, false, ctx.Err()
 	}
-	result, err := storage.Collect(ctx, storage.GCOptions{
-		StoreDir: store, Apply: true, KeepPackGenerations: 1,
-		AuthorizePackGenerationRemoval: func(ctx context.Context, candidate storage.GCCandidate) (storage.PackGenerationRemovalGuard, error) {
-			return pack.AuthorizeGenerationRemoval(ctx, store, candidate)
-		},
-	})
+	result, err := collectOldGenerations(ctx, store)
 	return result, true, err
 }
 
@@ -3475,7 +3470,7 @@ func startStorageMaintenance(
 		defer close(done)
 		defer debug.FreeOSMemory()
 		result, ran, err := run(ctx, store)
-		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, storage.ErrManagedSessionBusy) {
+		if err != nil && !errors.Is(err, context.Canceled) && !isManagedSessionBusy(err) {
 			_, _ = fmt.Fprintf(diagnostics, "storage maintenance failed: %v\n", err)
 		} else if ran && result.RetainedUnprovedCount != 0 {
 			_, _ = fmt.Fprintf(diagnostics, "storage maintenance retained %d candidate(s) (%d apparent bytes) without exact durable deletion proof\n", result.RetainedUnprovedCount, result.RetainedUnprovedApparentBytes)

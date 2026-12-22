@@ -126,16 +126,21 @@ func TestBuildEstimatesPriceLooseObjectsByStoredSize(t *testing.T) {
 	compressible := bytes.Repeat([]byte(`{"type":"response_item","text":"the same assistant text again"}`+"\n"), 300000)
 	refs := putObjects(t, root, compressible)
 	writeManifest(t, root, "session", refs)
-	references, count, rawBytes, err := buildReferenceIndex(context.Background(), root, filepath.Join(t.TempDir(), "refs.sqlite"))
+	references, err := buildReferenceIndex(context.Background(), root, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer references.Close()
-	compacted, err := estimateCompactedGeneration(context.Background(), root, references, nil, count, rawBytes, defaultBlockBytes)
+	count, rawBytes := references.count, references.rawBytes
+	loose, err := looseObjects(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	metadataOnly, err := estimateGenerationMetadata(context.Background(), root, count, rawBytes, defaultBlockBytes, 0)
+	compacted, err := estimateCompactedGeneration(context.Background(), root, loose, references, nil, count, rawBytes, defaultBlockBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadataOnly, err := estimateGenerationMetadata(context.Background(), root, nil, count, rawBytes, defaultBlockBytes, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

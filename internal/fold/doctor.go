@@ -111,6 +111,11 @@ func WalkManifestPaths(storeDir string, visit func(path string) error) error {
 
 func walkManifestPaths(storeDir string, visit func(path string) error) error {
 	manifestDir := filepath.Join(storeDir, "manifests")
+	// Only a store without the directory has no manifests. A file that goes
+	// missing later must not end the walk as if it were complete.
+	if _, err := os.Lstat(manifestDir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	err := filepath.WalkDir(manifestDir, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -120,9 +125,6 @@ func walkManifestPaths(storeDir string, visit func(path string) error) error {
 		}
 		return visit(path)
 	})
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
 	if err != nil {
 		return fmt.Errorf("read manifest directory: %w", err)
 	}

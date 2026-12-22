@@ -2,13 +2,11 @@ package pack
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"math"
 	"os"
 	"path/filepath"
-
-	"github.com/samekind/codexfold/internal/fold"
+	"time"
 )
 
 // estimateCompactedGeneration follows Build's encoded-block reuse decision.
@@ -16,28 +14,14 @@ import (
 // a compaction, but they do not expand back to their much larger raw size.
 // Loose or incompatible objects are conservatively priced as re-encoded raw
 // data. The writer and storage guard still enforce the hard space limits.
-func estimateCompactedGeneration(ctx context.Context, store string, refs *sql.DB, previous *Resolver, count, rawBytes, blockBytes int64) (int64, error) {
-	rows, err := refs.QueryContext(ctx, `select digest,raw_bytes from pack_references order by digest`)
-	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
-	objects := fold.NewObjectStore(store)
+func estimateCompactedGeneration(ctx context.Context, store string, looseSet map[string]int64, refs *referenceIndex, previous *Resolver, count, rawBytes, blockBytes int64) (int64, error) {
+	rows := refs.rows(ctx)
+	packed := newPreviousObjects(previous)
 	var reencodedRaw, copiedEncoded int64
 	for rows.Next() {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		var digest string
-		var size int64
-		if err := rows.Scan(&digest, &size); err != nil {
-			return 0, err
-		}
-		loose, looseErr := os.Lstat(objects.ObjectPath(digest))
-		if looseErr != nil && !errors.Is(looseErr, os.ErrNotExist) {
-			return 0, looseErr
-		}
-		if looseErr == nil {
+		ref := rows.Ref()
+		digest, size := ref.SHA256, ref.RawBytes
+		if loose, ok := looseSet[digest]; ok {
 			encoded := looseEncodedEstimate(size, loose)
 			if copiedEncoded > math.MaxInt64-encoded {
 				return 0, errors.New("compacted generation projection overflow")
@@ -52,7 +36,7 @@ func estimateCompactedGeneration(ctx context.Context, store string, refs *sql.DB
 			reencodedRaw += size
 			continue
 		}
-		object, found, err := previous.lookupObject(digest)
+		object, found, err := packed.lookup(digest)
 		if err != nil {
 			return 0, err
 		}
@@ -86,20 +70,14 @@ func estimateCompactedGeneration(ctx context.Context, store string, refs *sql.DB
 	if copiedEncoded > math.MaxInt64-encodedBound {
 		return 0, errors.New("compacted generation projection overflow")
 	}
-	return estimateGenerationMetadata(ctx, store, count, rawBytes, blockBytes, copiedEncoded+encodedBound)
+	return estimateGenerationMetadata(ctx, store, previous, count, rawBytes, blockBytes, copiedEncoded+encodedBound)
 }
 
 // Bound newly allocated bytes rather than charging shared payloads again.
-// Metadata is deliberately uncompressed and doubled to cover its index and
-// recovery-archive copies; tar/catalog/header slack is counted per file.
-func estimateIncrementalGeneration(ctx context.Context, store string, refs *sql.DB, previous *Resolver, count, rawBytes, blockBytes int64) (int64, error) {
-	rows, err := refs.QueryContext(ctx, `select digest,raw_bytes from pack_references order by digest`)
-	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
+func estimateIncrementalGeneration(ctx context.Context, store string, looseSet map[string]int64, refs *referenceIndex, previous *Resolver, count, rawBytes, blockBytes int64) (int64, error) {
+	rows := refs.rows(ctx)
+	packed := newPreviousObjects(previous)
 	var added int64
-	objects := fold.NewObjectStore(store)
 	add := func(n int64) error {
 		if n < 0 || added > math.MaxInt64-n {
 			return errors.New("incremental projection overflow")
@@ -108,23 +86,13 @@ func estimateIncrementalGeneration(ctx context.Context, store string, refs *sql.
 		return nil
 	}
 	for rows.Next() {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		var digest string
-		var size int64
-		if err := rows.Scan(&digest, &size); err != nil {
-			return 0, err
-		}
-		object, found, err := previous.lookupObject(digest)
+		ref := rows.Ref()
+		digest, size := ref.SHA256, ref.RawBytes
+		object, found, err := packed.lookup(digest)
 		if err != nil {
 			return 0, err
 		}
-		loose, looseErr := os.Lstat(objects.ObjectPath(digest))
-		if looseErr != nil && !errors.Is(looseErr, os.ErrNotExist) {
-			return 0, looseErr
-		}
-		if looseErr == nil {
+		if loose, ok := looseSet[digest]; ok {
 			if err := add(looseEncodedEstimate(size, loose)); err != nil {
 				return 0, err
 			}
@@ -141,10 +109,16 @@ func estimateIncrementalGeneration(ctx context.Context, store string, refs *sql.
 	if err != nil {
 		return 0, err
 	}
-	return estimateGenerationMetadata(ctx, store, count, rawBytes, blockBytes, payload)
+	return estimateGenerationMetadata(ctx, store, previous, count, rawBytes, blockBytes, payload)
 }
 
-func estimateGenerationMetadata(ctx context.Context, store string, count, rawBytes, blockBytes, payload int64) (int64, error) {
+// estimateGenerationMetadata adds the index, the recovery archive and the
+// temporary reference index to payload. The archive holds the index and every
+// manifest compressed. What the previous archive already holds is priced at
+// its real size, and only manifests written since at their full size: pricing
+// all of them uncompressed asked for 2.9 GB on a store whose metadata takes
+// 0.6 GB, and refused builds that would have fit.
+func estimateGenerationMetadata(ctx context.Context, store string, previous *Resolver, count, rawBytes, blockBytes, payload int64) (int64, error) {
 	added := payload
 	add := func(n int64) error {
 		if n < 0 || added > math.MaxInt64-n {
@@ -153,19 +127,18 @@ func estimateGenerationMetadata(ctx context.Context, store string, count, rawByt
 		added += n
 		return nil
 	}
+	const referenceRecordBytes = 128
 	// At most one partial block per object, plus full blocks.
 	blocks := rawBytes/blockBytes + count
-	if count > math.MaxInt64/104 || blocks > math.MaxInt64/138 {
-		return 0, errors.New("incremental index projection overflow")
+	if count > math.MaxInt64/(4*referenceRecordBytes) || blocks > math.MaxInt64/(4*blockV3RecordBytes) {
+		return 0, errors.New("generation metadata projection overflow")
 	}
-	if err := add(count * 104); err != nil {
-		return 0, err
-	}
-	if err := add(blocks * 138); err != nil {
-		return 0, err
-	}
-	if err := add(64 << 20); err != nil {
-		return 0, err
+	index := count*objectV3RecordBytes + blocks*blockV3RecordBytes
+	archived, archivedIndex, since := archivedMetadata(previous)
+	for _, n := range []int64{64 << 20, count * referenceRecordBytes, index, max(0, index-archivedIndex), archived + archived/8} {
+		if err := add(n); err != nil {
+			return 0, err
+		}
 	}
 	err := filepath.WalkDir(filepath.Join(store, "manifests"), func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -181,12 +154,32 @@ func estimateGenerationMetadata(ctx context.Context, store string, count, rawByt
 		if err != nil {
 			return err
 		}
-		if info.Size() > (math.MaxInt64-4096)/2 {
-			return errors.New("incremental manifest projection overflow")
+		if info.ModTime().Before(since) {
+			return nil
 		}
-		return add(info.Size()*2 + 4096)
+		return add(info.Size() + 4096)
 	})
 	return added, err
+}
+
+// archivedMetadata returns the size of a generation's recovery archive, the
+// size of the index inside it, and the time before which a manifest is in it.
+// Without an archive everything counts as new.
+func archivedMetadata(previous *Resolver) (int64, int64, time.Time) {
+	if previous == nil || previous.v3 == nil {
+		return 0, 0, time.Time{}
+	}
+	directory := filepath.Dir(previous.v3.objects.Name())
+	archive, err := os.Lstat(filepath.Join(directory, recoveryArchiveFilename))
+	if err != nil {
+		return 0, 0, time.Time{}
+	}
+	written, err := os.Lstat(filepath.Join(directory, indexV3MetaFilename))
+	if err != nil {
+		return 0, 0, time.Time{}
+	}
+	meta := previous.v3.meta
+	return archive.Size(), meta.ObjectCount*objectV3RecordBytes + meta.BlockCount*blockV3RecordBytes, written.ModTime().Add(-time.Hour)
 }
 
 // looseEncodedEstimate prices a loose object's packed blocks from its
@@ -194,11 +187,10 @@ func estimateGenerationMetadata(ctx context.Context, store string, count, rawByt
 // of new session content about threefold and kept it from running on a
 // nearly full disk. Pack blocks use a stronger level than loose objects, so
 // a quarter more plus per-object slack is a safe bound; raw stays the cap.
-func looseEncodedEstimate(rawBytes int64, loose os.FileInfo) int64 {
+func looseEncodedEstimate(rawBytes int64, stored int64) int64 {
 	if rawBytes < 0 {
 		return 0
 	}
-	stored := loose.Size()
 	if stored < 0 || stored > (math.MaxInt64-4096)/5*4 {
 		return rawBytes
 	}

@@ -19,7 +19,7 @@ func CompleteAccounting(ctx context.Context, assessment Assessment, storeDir str
 	if storeDir == "" {
 		return accounting
 	}
-	after, err := Scan(ctx, Options{StoreDir: storeDir, AllowMetadataIssues: true})
+	after, err := Scan(ctx, Options{StoreDir: storeDir, AllowMetadataIssues: true, ManifestCache: SharedManifestCache(storeDir)})
 	if err != nil {
 		accounting.AfterInventoryError = err.Error()
 		return accounting

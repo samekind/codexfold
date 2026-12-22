@@ -12,7 +12,8 @@ import (
 // RemoveAbandonedBuilds deletes what pack builds that never finished left
 // behind: staging generations (packs/.generation-*) and reference indexes
 // (.pack-references-*). A build is killed with its process when the machine
-// restarts or the daemon is replaced, so its deferred cleanup never runs.
+// restarts or the daemon is replaced, so its deferred cleanup never runs. The
+// same goes for a collection that was killed while it removed a generation.
 //
 // Build takes the objects lock before it creates either directory and holds it
 // until it has published or removed them; the lock is released when its
@@ -50,5 +51,5 @@ func RemoveAbandonedBuilds(storeDir string) ([]string, error) {
 			removed = append(removed, path)
 		}
 	}
-	return removed, nil
+	return removed, storage.RecoverStagedPackGenerations(storeDir)
 }

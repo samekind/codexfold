@@ -35,6 +35,9 @@ type enrollmentRequest struct {
 	Route     string                 `json:"route"`
 	Observed  mountfs.NativeIdentity `json:"observed"`
 	CreatedAt string                 `json:"created_at"`
+	// Background marks a file an automatic cycle chose: nobody is waiting for
+	// it, so it is folded at low priority.
+	Background bool `json:"background,omitempty"`
 }
 
 type enrollmentResult struct {
@@ -110,13 +113,43 @@ func submitEnrollment(ctx context.Context, store string, request enrollmentReque
 		}
 		select {
 		case <-ctx.Done():
-			// An unclaimed request is withdrawn; a claimed one finishes and
-			// its result is cleaned later. The native file is safe either way.
-			_ = os.Remove(requestPath)
+			// An unclaimed request disappears. A claimed one is asked to stop,
+			// and its result is cleaned later. The native file is safe either
+			// way.
+			if err := os.Remove(requestPath); errors.Is(err, os.ErrNotExist) {
+				_ = os.WriteFile(filepath.Join(directory, request.ID+withdrawnSuffix), nil, 0o600)
+			}
 			return enrollmentResult{}, ctx.Err()
 		case <-ticker.C:
 		}
 	}
+}
+
+// withdrawnSuffix names the file that tells the daemon nobody wants a claimed
+// request any more.
+const withdrawnSuffix = ".withdrawn"
+
+var errEnrollmentWithdrawn = errors.New("the enrollment request was withdrawn")
+
+// untilWithdrawn cancels the returned context when the submitter gives up.
+func untilWithdrawn(ctx context.Context, path string) (context.Context, func()) {
+	watched, cancel := context.WithCancelCause(ctx)
+	go func() {
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-watched.Done():
+				return
+			case <-ticker.C:
+				if _, err := os.Lstat(path); err == nil {
+					cancel(errEnrollmentWithdrawn)
+					return
+				}
+			}
+		}
+	}()
+	return watched, func() { cancel(nil) }
 }
 
 // processEnrollmentRequests runs in the daemon. Each request is answered
@@ -182,7 +215,12 @@ func processEnrollmentRequests(ctx context.Context, filesystem *mountfs.Filesyst
 			} else if named {
 				result.Rejected, result.Error = true, "the id is already in use"
 			} else {
-				enrollErr := filesystem.EnrollNativeFile(ctx, request.ID, request.Route, request.Observed, mountfs.EnrollOptions{
+				withdrawnPath := filepath.Join(directory, request.ID+withdrawnSuffix)
+				foldCtx, stopWatching := untilWithdrawn(ctx, withdrawnPath)
+				if request.Background {
+					foldCtx = withBackgroundWork(foldCtx)
+				}
+				enrollErr := filesystem.EnrollNativeFile(foldCtx, request.ID, request.Route, request.Observed, mountfs.EnrollOptions{
 					Prepare: func(ctx context.Context, source, id string) (*vfs.Session, io.Closer, error) {
 						return prepareNativeEnrollment(ctx, home, store, source, id)
 					},
@@ -191,12 +229,17 @@ func processEnrollmentRequests(ctx context.Context, filesystem *mountfs.Filesyst
 						return nativeFileHasExternalWriter(ctx, home, request.Route, nativePath)
 					},
 				})
+				withdrawn := errors.Is(context.Cause(foldCtx), errEnrollmentWithdrawn)
+				stopWatching()
+				_ = os.Remove(withdrawnPath)
 				switch {
 				case enrollErr == nil:
 					result.Committed = true
 					// A store's first enrollment has no pack yet; build one now
 					// so a restart never finds managed state without a pack.
 					ensurePackPublished(ctx, home, store)
+				case withdrawn:
+					result.Rejected, result.Error = true, errEnrollmentWithdrawn.Error()
 				case errors.Is(enrollErr, context.Canceled):
 					return enrollErr
 				default:
@@ -386,7 +429,7 @@ func cleanupStaleEnrollments(filesystem *mountfs.Filesystem, store string) error
 	entries, err := os.ReadDir(directory)
 	if err == nil {
 		for _, entry := range entries {
-			if strings.HasSuffix(entry.Name(), ".result.json") {
+			if strings.HasSuffix(entry.Name(), ".result.json") || strings.HasSuffix(entry.Name(), withdrawnSuffix) {
 				if info, err := entry.Info(); err == nil && time.Since(info.ModTime()) > 24*time.Hour {
 					_ = os.Remove(filepath.Join(directory, entry.Name()))
 				}

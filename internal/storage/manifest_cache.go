@@ -11,12 +11,13 @@ import (
 )
 
 // ManifestCache remembers, per manifest file, the few fields an inventory
-// uses and the digest of its bytes, so a periodic scan decodes and hashes only
-// the manifests that changed since the last scan instead of all of them.
+// uses and the digest of its bytes, so a scan decodes and hashes only the
+// manifests that changed since the last scan instead of all of them: on one
+// store 1.2 GB of JSON, several times per folded file.
 // Manifests are published by renaming a complete file into place, so an
-// unchanged file identity means unchanged content. A nil cache reads every
-// manifest. Only read-only observers should use one: destructive callers
-// prove manifests from their bytes every time.
+// unchanged file identity, change time included, means unchanged content. A
+// nil cache reads every manifest, as doctor does. Maintenance that deletes
+// data also needs the pack proof, which rebuilt each manifest's source.
 type ManifestCache struct {
 	mu      sync.Mutex
 	entries map[string]manifestCacheEntry

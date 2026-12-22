@@ -289,11 +289,16 @@ func (z *nativeZstFolder) pass(ctx context.Context) error {
 	// The largest files free the most space per pass.
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Info.Size() > candidates[j].Info.Size() })
 	deadline := time.Now().Add(nativeZstPassBudget)
+	var worked time.Time
 	var passErr error
 	for _, file := range candidates {
+		if !worked.IsZero() {
+			restAfterWork(work, time.Since(worked))
+		}
 		if time.Now().After(deadline) || restoreAllInProgress(z.store) {
 			break
 		}
+		worked = time.Now()
 		prepared, err := nativezst.Prepare(work, z.source, file.Path)
 		if err != nil {
 			if work.Err() != nil {
@@ -358,6 +363,15 @@ func (z *nativeZstFolder) pass(ctx context.Context) error {
 		}
 	}
 	return passErr
+}
+
+// restAfterWork keeps folding inside the service to about a third of one core.
+// It shares the process with file reads, so its priority cannot be lowered.
+func restAfterWork(ctx context.Context, worked time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(min(2*worked, 10*time.Second)):
+	}
 }
 
 // withNativeFootprint adds the native session tree to the storage figures, so

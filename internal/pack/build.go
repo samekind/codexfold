@@ -1,9 +1,9 @@
 package pack
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,7 +19,6 @@ import (
 	"github.com/samekind/codexfold/internal/dirsync"
 	"github.com/samekind/codexfold/internal/fold"
 	"github.com/samekind/codexfold/internal/storage"
-	_ "modernc.org/sqlite"
 )
 
 type BuildOptions struct {
@@ -78,11 +77,12 @@ func Build(ctx context.Context, storeDir string, options BuildOptions) (BuildRes
 		return BuildResult{}, err
 	}
 	defer os.RemoveAll(referenceDirectory)
-	references, objectCount, rawBytes, err := buildReferenceIndex(ctx, storeDir, filepath.Join(referenceDirectory, "references.sqlite"))
+	references, err := buildReferenceIndex(ctx, storeDir, referenceDirectory)
 	if err != nil {
 		return BuildResult{}, err
 	}
 	defer references.Close()
+	objectCount, rawBytes := references.count, references.rawBytes
 	var packedSource *Resolver
 	var rewrite rewritePlan
 	if previousGeneration != "" {
@@ -113,19 +113,23 @@ func Build(ctx context.Context, storeDir string, options BuildOptions) (BuildRes
 	// every packed object. Price those exact copies as stored bytes; pricing the
 	// entire logical corpus as new raw data can reject a sub-16-GiB generation
 	// even when the disk has ample room to build it.
-	estimatedBytes, err := estimateCompactedGeneration(ctx, storeDir, references, packedSource, objectCount, rawBytes, options.BlockBytes)
+	looseSet, err := looseObjects(storeDir)
+	if err != nil {
+		return BuildResult{}, err
+	}
+	estimatedBytes, err := estimateCompactedGeneration(ctx, storeDir, looseSet, references, packedSource, objectCount, rawBytes, options.BlockBytes)
 	if err != nil {
 		return BuildResult{}, err
 	}
 	if options.Incremental && packedSource != nil {
-		incrementalBytes, projectionErr := estimateIncrementalGeneration(ctx, storeDir, references, packedSource, objectCount, rawBytes, options.BlockBytes)
+		incrementalBytes, projectionErr := estimateIncrementalGeneration(ctx, storeDir, looseSet, references, packedSource, objectCount, rawBytes, options.BlockBytes)
 		err = projectionErr
 		if err != nil {
 			return BuildResult{}, err
 		}
 		// Rewrite only the old pack files worth it that fit the free space:
 		// dropped objects no longer force copying the whole pack at once.
-		usage, usageErr := packFileUsage(ctx, storeDir, references, packedSource, options.BlockBytes)
+		usage, usageErr := packFileUsage(ctx, looseSet, references, packedSource, options.BlockBytes)
 		if usageErr != nil {
 			return BuildResult{}, usageErr
 		}
@@ -176,6 +180,8 @@ func Build(ctx context.Context, storeDir string, options BuildOptions) (BuildRes
 	}
 	defer objectsFile.Close()
 	defer blocksFile.Close()
+	objectRecords := bufio.NewWriterSize(objectsFile, 1<<20)
+	blockRecords := bufio.NewWriterSize(blocksFile, 1<<20)
 	// SpeedDefault gives up on blocks whose only redundancy is entropy (base64
 	// payloads, encrypted reasoning text) and leaves them raw. SpeedBetter
 	// entropy-codes them: on a real 15 GB pack it shrank the raw blocks by 30%
@@ -191,30 +197,27 @@ func Build(ctx context.Context, storeDir string, options BuildOptions) (BuildRes
 	defer encoder.Close()
 	store := fold.NewObjectStore(storeDir)
 	buffer := make([]byte, int(options.BlockBytes))
-	rows, err := references.QueryContext(ctx, `select digest, raw_bytes from pack_references order by digest`)
-	if err != nil {
-		_ = objectsFile.Close()
-		_ = blocksFile.Close()
-		return BuildResult{}, err
-	}
+	rows := references.rows(ctx)
+	packed := newPreviousObjects(packedSource)
 	packIndexes := make(map[string]uint32)
 	packNames := make([]string, 0)
 	imported := make(map[string]string)
+	// What the previous generation already proved carries over to the files
+	// this build links; everything else is read back before publication.
+	base := &proofBase{linked: make(map[string]string), indexed: references.manifests}
+	if packedSource != nil {
+		base.previous, base.proof = packedSource, loadGenerationProof(storeDir, previousGeneration)
+	}
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
-			_ = rows.Close()
 			return BuildResult{}, err
 		}
-		var ref fold.ObjectRef
-		if err := rows.Scan(&ref.SHA256, &ref.RawBytes); err != nil {
-			_ = rows.Close()
-			return BuildResult{}, err
-		}
+		ref := rows.Ref()
 		// Keep immutable compressed blocks compressed. Candidate verification
 		// below still reconstructs and hashes them before publication.
 		if packedSource != nil {
-			if _, statErr := os.Stat(store.ObjectPath(ref.SHA256)); errors.Is(statErr, os.ErrNotExist) {
-				object, found, lookupErr := packedSource.lookupObject(ref.SHA256)
+			if _, loose := looseSet[ref.SHA256]; !loose {
+				object, found, lookupErr := packed.lookup(ref.SHA256)
 				if lookupErr != nil {
 					return BuildResult{}, lookupErr
 				}
@@ -247,6 +250,7 @@ func Build(ctx context.Context, storeDir string, options BuildOptions) (BuildRes
 									return BuildResult{}, fmt.Errorf("reuse immutable pack extent: %w", err)
 								}
 								imported[block.Pack] = name
+								base.linked[name] = block.Pack
 							}
 							offset = block.PackOffset
 						} else {
@@ -284,7 +288,7 @@ func Build(ctx context.Context, storeDir string, options BuildOptions) (BuildRes
 						if rawEncoding {
 							encoding = 1
 						}
-						if _, err := blocksFile.Write(encodeBlockV3(blockV3Record{PackIndex: index, PackOffset: offset, StoredBytes: storedBytes, RawOffset: block.RawOffset, RawBytes: block.RawBytes, Digest: digest, Encoding: encoding})); err != nil {
+						if _, err := blockRecords.Write(encodeBlockV3(blockV3Record{PackIndex: index, PackOffset: offset, StoredBytes: storedBytes, RawOffset: block.RawOffset, RawBytes: block.RawBytes, Digest: digest, Encoding: encoding})); err != nil {
 							return BuildResult{}, err
 						}
 						result.BlockCount++
@@ -295,14 +299,12 @@ func Build(ctx context.Context, storeDir string, options BuildOptions) (BuildRes
 					if err != nil {
 						return BuildResult{}, err
 					}
-					if _, err := objectsFile.Write(encodeObjectV3(objectV3Record{Digest: digest, RawBytes: ref.RawBytes, FirstBlock: first, BlockCount: uint32(len(object.Blocks))})); err != nil {
+					if _, err := objectRecords.Write(encodeObjectV3(objectV3Record{Digest: digest, RawBytes: ref.RawBytes, FirstBlock: first, BlockCount: uint32(len(object.Blocks))})); err != nil {
 						return BuildResult{}, err
 					}
 					result.ReusedEncodedObjects++
 					continue
 				}
-			} else if statErr != nil {
-				return BuildResult{}, statErr
 			}
 		}
 		stream, err := store.OpenStream(ref)
@@ -344,7 +346,7 @@ func Build(ctx context.Context, storeDir string, options BuildOptions) (BuildRes
 				if encoding == EncodingRaw {
 					encodingByte = 1
 				}
-				if _, err := blocksFile.Write(encodeBlockV3(blockV3Record{PackIndex: packIndex, PackOffset: packOffset, StoredBytes: int64(len(stored)), RawOffset: rawOffset, RawBytes: int64(n), Digest: blockHash, Encoding: encodingByte})); err != nil {
+				if _, err := blockRecords.Write(encodeBlockV3(blockV3Record{PackIndex: packIndex, PackOffset: packOffset, StoredBytes: int64(len(stored)), RawOffset: rawOffset, RawBytes: int64(n), Digest: blockHash, Encoding: encodingByte})); err != nil {
 					_ = stream.Close()
 					return BuildResult{}, err
 				}
@@ -376,18 +378,17 @@ func Build(ctx context.Context, storeDir string, options BuildOptions) (BuildRes
 		if err != nil {
 			return BuildResult{}, err
 		}
-		if _, err := objectsFile.Write(encodeObjectV3(objectV3Record{Digest: digest, RawBytes: ref.RawBytes, FirstBlock: firstBlock, BlockCount: objectBlocks})); err != nil {
+		if _, err := objectRecords.Write(encodeObjectV3(objectV3Record{Digest: digest, RawBytes: ref.RawBytes, FirstBlock: firstBlock, BlockCount: objectBlocks})); err != nil {
 			return BuildResult{}, err
 		}
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return BuildResult{}, err
-	}
-	if err := rows.Close(); err != nil {
 		return BuildResult{}, err
 	}
 	if err := writer.close(); err != nil {
+		return BuildResult{}, err
+	}
+	if err := errors.Join(objectRecords.Flush(), blockRecords.Flush()); err != nil {
 		return BuildResult{}, err
 	}
 	if err := syncAndCloseIndexFiles(objectsFile, blocksFile); err != nil {
@@ -398,13 +399,14 @@ func Build(ctx context.Context, storeDir string, options BuildOptions) (BuildRes
 	if err := writeIndexV3Meta(temporaryDir, meta); err != nil {
 		return BuildResult{}, err
 	}
-	if err := writeRecoveryArchive(storeDir, temporaryDir, meta); err != nil {
+	manifests, err := writeRecoveryArchive(ctx, storeDir, temporaryDir, meta, base)
+	if err != nil {
 		return BuildResult{}, err
 	}
-	if err := verifyGeneration(ctx, temporaryDir); err != nil {
+	if err := verifyCandidate(ctx, temporaryDir, base); err != nil {
 		return BuildResult{}, fmt.Errorf("verify candidate pack generation: %w", err)
 	}
-	recoveryCatalog, err := VerifyRecoveryDirectory(ctx, storeDir, temporaryDir)
+	recoveryCatalog, err := verifyRecoveryDirectory(ctx, temporaryDir, base)
 	if err != nil {
 		return BuildResult{}, fmt.Errorf("verify candidate pack recovery archive: %w", err)
 	}
@@ -412,10 +414,14 @@ func Build(ctx context.Context, storeDir string, options BuildOptions) (BuildRes
 	if err != nil {
 		return BuildResult{}, fmt.Errorf("open candidate pack generation: %w", err)
 	}
-	verifyManifestErr := verifyRecoveryAndLiveManifests(ctx, storeDir, temporaryDir, recoveryCatalog, candidateResolver)
+	verifyManifestErr := verifyRecoveryAndLiveManifests(ctx, storeDir, temporaryDir, recoveryCatalog, candidateResolver, manifests)
 	closeCandidateErr := candidateResolver.Close()
 	if err := errors.Join(verifyManifestErr, closeCandidateErr); err != nil {
 		return BuildResult{}, fmt.Errorf("verify candidate recovery manifests: %w", err)
+	}
+	proof, err := candidateProof(temporaryDir, meta, recoveryCatalog, manifests, base)
+	if err != nil {
+		return BuildResult{}, err
 	}
 	finalDir := filepath.Join(packsDir, generation)
 	if err := os.Rename(temporaryDir, finalDir); err != nil {
@@ -447,6 +453,7 @@ func Build(ctx context.Context, storeDir string, options BuildOptions) (BuildRes
 	if err := publishCurrent(packsDir, generation); err != nil {
 		return BuildResult{}, err
 	}
+	proof.save(storeDir)
 	result.Storage = storage.CompleteAccounting(ctx, storageAssessment, storeDir)
 	return result, nil
 }
@@ -499,74 +506,6 @@ func estimatedGenerationBytes(rawBytes int64) (int64, error) {
 		return 0, errors.New("pack generation byte estimate overflow")
 	}
 	return rawBytes + compressionOverhead, nil
-}
-
-func buildReferenceIndex(ctx context.Context, storeDir string, path string) (*sql.DB, int64, int64, error) {
-	database, err := sql.Open("sqlite", path)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	keep := false
-	defer func() {
-		if !keep {
-			_ = database.Close()
-		}
-	}()
-	if _, err := database.ExecContext(ctx, `pragma journal_mode=off; pragma synchronous=off; pragma temp_store=file; pragma cache_size=-16384; create table pack_references (digest text primary key, raw_bytes integer not null) without rowid`); err != nil {
-		return nil, 0, 0, err
-	}
-	transaction, err := database.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	statement, err := transaction.PrepareContext(ctx, `insert into pack_references(digest, raw_bytes) values (?, ?) on conflict(digest) do update set raw_bytes = case when raw_bytes = excluded.raw_bytes then raw_bytes else -1 end`)
-	if err != nil {
-		_ = transaction.Rollback()
-		return nil, 0, 0, err
-	}
-	err = filepath.WalkDir(filepath.Join(storeDir, "manifests"), func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
-			return nil
-		}
-		manifest, err := fold.LoadManifestPath(path)
-		if err != nil {
-			return err
-		}
-		for _, part := range manifest.Parts {
-			if _, err := statement.ExecContext(ctx, part.Object.SHA256, part.Object.RawBytes); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	closeErr := statement.Close()
-	if err != nil {
-		_ = transaction.Rollback()
-		return nil, 0, 0, fmt.Errorf("read manifests for pack build: %w", err)
-	}
-	if closeErr != nil {
-		_ = transaction.Rollback()
-		return nil, 0, 0, closeErr
-	}
-	if err := transaction.Commit(); err != nil {
-		return nil, 0, 0, err
-	}
-	var conflicts int64
-	if err := database.QueryRowContext(ctx, `select count(*) from pack_references where raw_bytes < 0`).Scan(&conflicts); err != nil {
-		return nil, 0, 0, err
-	}
-	if conflicts != 0 {
-		return nil, 0, 0, fmt.Errorf("%d object digest(s) have conflicting raw lengths", conflicts)
-	}
-	var count, bytes int64
-	if err := database.QueryRowContext(ctx, `select count(*), coalesce(sum(raw_bytes), 0) from pack_references`).Scan(&count, &bytes); err != nil {
-		return nil, 0, 0, err
-	}
-	keep = true
-	return database, count, bytes, nil
 }
 
 func syncAndCloseIndexFiles(files ...*os.File) error {

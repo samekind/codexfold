@@ -313,27 +313,36 @@ func decodeObjectV3(data []byte) objectV3Record {
 }
 
 func (i *indexV3) expandObject(record objectV3Record) (Object, error) {
+	// An object's block records are adjacent: read them in a few large reads
+	// instead of one small read each.
+	var records []byte
+	var first int64
+	last := record.FirstBlock + int64(record.BlockCount)
+	return i.expandObjectFrom(record, func(position int64) ([]byte, error) {
+		if inside := position - first; records == nil || inside >= int64(len(records))/blockV3RecordBytes {
+			buffer := make([]byte, min(last-position, indexV3BlockRecordsPerRead)*blockV3RecordBytes)
+			if _, err := i.blocks.ReadAt(buffer, position*blockV3RecordBytes); err != nil {
+				return nil, err
+			}
+			records, first = buffer, position
+		}
+		inside := (position - first) * blockV3RecordBytes
+		return records[inside : inside+blockV3RecordBytes], nil
+	})
+}
+
+func (i *indexV3) expandObjectFrom(record objectV3Record, blockRecord func(int64) ([]byte, error)) (Object, error) {
 	if record.RawBytes < 0 || record.FirstBlock < 0 || int64(record.BlockCount) > i.meta.BlockCount-record.FirstBlock {
 		return Object{}, errors.New("invalid pack v3 object record")
 	}
 	object := Object{SHA256: hex.EncodeToString(record.Digest[:]), RawBytes: record.RawBytes, Blocks: make([]Block, 0, record.BlockCount)}
 	var expectedOffset int64
-	// An object's block records are adjacent: read them in a few large reads
-	// instead of one small read each.
-	var records []byte
-	var recordsFirst int64
 	for offset := uint32(0); offset < record.BlockCount; offset++ {
-		position := record.FirstBlock + int64(offset)
-		if inside := position - recordsFirst; records == nil || inside >= int64(len(records))/blockV3RecordBytes {
-			count := min(int64(record.BlockCount-offset), indexV3BlockRecordsPerRead)
-			buffer := make([]byte, count*blockV3RecordBytes)
-			if _, err := i.blocks.ReadAt(buffer, position*blockV3RecordBytes); err != nil {
-				return Object{}, err
-			}
-			records, recordsFirst = buffer, position
+		data, err := blockRecord(record.FirstBlock + int64(offset))
+		if err != nil {
+			return Object{}, err
 		}
-		inside := (position - recordsFirst) * blockV3RecordBytes
-		block := decodeBlockV3(records[inside : inside+blockV3RecordBytes])
+		block := decodeBlockV3(data)
 		if int(block.PackIndex) >= len(i.meta.Packs) || block.PackOffset < 0 || block.StoredBytes <= 0 || block.RawBytes <= 0 || block.RawOffset != expectedOffset {
 			return Object{}, fmt.Errorf("invalid pack v3 block for object %s", object.SHA256)
 		}

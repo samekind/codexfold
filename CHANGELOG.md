@@ -40,8 +40,31 @@ pre-1.0, so a minor version may contain compatibility changes.
 - "Background session refresh is taking longer than usual" on an idle service. A
   check that finds nothing to refresh now counts as a completed one.
 
+- Automatic folding can be stopped, and a full disk stops it. Turning it off
+  while a pack was being written killed the work and left the partial pack on
+  disk until the service restarted. Free space was only looked at before a step
+  began. Now a stop takes effect at once and removes what was half written. A
+  running fold or pack build checks the disk every second and gives its space
+  back when less than half the reserve (2.5 GiB by default) is left. Old
+  generations are still collected when there is no room for a new one.
+- A cleanup that was killed while it removed an old generation left it in a
+  hidden folder for good. The next start finishes the removal or undoes it.
+- A manifest that vanished while the store was being listed ended the list as if
+  it were complete. That is now an error.
+
 ### Changed
 
+- A folding cycle takes about a minute instead of about 25. Every
+  step used to read the whole store again to check it, about 18 times per cycle.
+  Now a step reads back only what is new, a record next to the store says which
+  files were already checked, and older ones are reread a little per cycle so
+  that all of them are checked again about monthly. `pack doctor` and `doctor`
+  still read everything. Measured on a copy of a store with 13 GB of packs,
+  2 million objects and 5,500 files, a whole cycle took 38 s on an idle Mac
+  and 91 s on a busy one, with 20–29 s of CPU and 210 MB of memory. The first
+  check after this update reads the whole store once.
+- Automatic folding runs below everything else: low CPU and disk priority on
+  macOS and Linux, below-normal priority on Windows, and two threads.
 - CodexFold no longer keeps triggers in Codex's database. The service removes
   the two that earlier versions added. Paths Codex saved inside the mount keep
   working after deactivation, through links left in its place.

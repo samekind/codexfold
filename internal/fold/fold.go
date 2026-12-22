@@ -215,6 +215,12 @@ func Fold(ctx context.Context, session Session, options FoldOptions) (FoldResult
 		ManifestPath: manifestPath, DryRun: !options.Apply,
 	}
 	store := NewObjectStore(options.StoreDir)
+	committed := false
+	defer func() {
+		if options.Apply && !committed {
+			store.DiscardCreated()
+		}
+	}()
 	objectReader := ObjectReader(store)
 	if options.ExistingReader != nil {
 		objectReader = fallbackObjectReader{primary: store, fallback: options.ExistingReader}
@@ -431,6 +437,9 @@ complete:
 	if err := store.SyncPending(ctx); err != nil {
 		return FoldResult{}, err
 	}
+	// A failure from here on may leave the manifest in place, so its objects
+	// stay whatever happens.
+	committed = true
 	if err := writeManifestPath(manifestPath, manifest, options.Overwrite); err != nil {
 		return FoldResult{}, err
 	}

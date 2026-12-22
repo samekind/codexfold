@@ -99,11 +99,17 @@ type recoveryRestoreTarget struct {
 	replace  bool
 }
 
-func writeRecoveryArchive(storeDir string, generationDir string, meta indexV3Meta) error {
-	sources, packFiles, err := collectRecoverySources(storeDir, generationDir, meta)
+// writeRecoveryArchive writes the archive a damaged store is rebuilt from and
+// returns the manifests it proved against the new generation on the way.
+func writeRecoveryArchive(ctx context.Context, storeDir string, generationDir string, meta indexV3Meta, base *proofBase) (map[string]provenManifest, error) {
+	sources, packFiles, manifests, err := collectRecoverySources(ctx, storeDir, generationDir, meta, base)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	return manifests, writeRecoverySources(ctx, generationDir, meta, sources, packFiles)
+}
+
+func writeRecoverySources(ctx context.Context, generationDir string, meta indexV3Meta, sources []recoverySource, packFiles []RecoveryFile) error {
 	catalog := RecoveryCatalog{
 		Version: recoveryVersion, Kind: recoveryKind, Generation: meta.Generation,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), PackFiles: packFiles,
@@ -143,7 +149,7 @@ func writeRecoveryArchive(storeDir string, generationDir string, meta indexV3Met
 		return writeFailure(err)
 	}
 	for _, source := range sources {
-		if err := writeRecoveryFile(archive, source); err != nil {
+		if err := writeRecoveryFile(ctx, archive, source); err != nil {
 			return writeFailure(err)
 		}
 	}
@@ -170,7 +176,7 @@ func writeRecoveryArchive(storeDir string, generationDir string, meta indexV3Met
 	return syncDirectory(generationDir)
 }
 
-func writeLegacyGenerationRecoveryArchive(storeDir string, directory string) error {
+func writeLegacyGenerationRecoveryArchive(ctx context.Context, storeDir string, directory string) error {
 	index, err := openIndexV3(directory)
 	if err != nil {
 		return fmt.Errorf("open legacy current pack index: %w", err)
@@ -179,25 +185,26 @@ func writeLegacyGenerationRecoveryArchive(storeDir string, directory string) err
 	if err := index.close(); err != nil {
 		return err
 	}
-	if err := writeRecoveryArchive(storeDir, directory, meta); err != nil {
+	if _, err := writeRecoveryArchive(ctx, storeDir, directory, meta, nil); err != nil {
 		return fmt.Errorf("create legacy current recovery archive: %w", err)
 	}
 	return nil
 }
 
-func collectRecoverySources(storeDir string, generationDir string, meta indexV3Meta) ([]recoverySource, []RecoveryFile, error) {
+func collectRecoverySources(ctx context.Context, storeDir string, generationDir string, meta indexV3Meta, base *proofBase) ([]recoverySource, []RecoveryFile, map[string]provenManifest, error) {
 	var sources []recoverySource
-	for _, name := range []string{indexV3MetaFilename, indexV3ObjectsFile, indexV3BlocksFile} {
+	manifests := make(map[string]provenManifest)
+	for _, name := range indexV3Files {
 		path := filepath.Join(generationDir, name)
-		identity, err := recoveryFileIdentity(name, path)
+		identity, err := recoveryFileIdentityContext(ctx, name, path)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		sources = append(sources, recoverySource{archivePath: name, diskPath: path, identity: identity})
 	}
 	resolver, err := openGeneration(generationDir, 0, false)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer resolver.Close()
 	manifestRoot := filepath.Join(filepath.Clean(storeDir), "manifests")
@@ -208,6 +215,9 @@ func collectRecoverySources(storeDir string, generationDir string, meta indexV3M
 		if walkErr != nil {
 			return walkErr
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
 			return nil
 		}
@@ -216,41 +226,48 @@ func collectRecoverySources(storeDir string, generationDir string, meta indexV3M
 		if err != nil || !safeRecoveryPath(archivePath) || !strings.HasPrefix(archivePath, "manifests/") {
 			return fmt.Errorf("unsafe recovery manifest path %q", path)
 		}
-		manifest, loadErr := fold.LoadManifestPath(path)
-		if loadErr != nil {
-			return loadErr
-		}
-		if verifyErr := fold.VerifyManifest(context.Background(), resolver, manifest); verifyErr != nil {
-			if errors.Is(verifyErr, ErrObjectNotPacked) {
+		proven, ok := base.manifest(archivePath, path)
+		if !ok {
+			proven, err = proveManifest(ctx, resolver, path)
+			if errors.Is(err, ErrObjectNotPacked) {
 				return nil
 			}
-			return verifyErr
+			if err != nil {
+				return err
+			}
 		}
-		identity, err := recoveryFileIdentity(archivePath, path)
-		if err != nil {
-			return err
-		}
+		manifests[archivePath] = proven
+		identity := RecoveryFile{Path: archivePath, Bytes: proven.Identity.Size, SHA256: proven.SHA256}
 		sources = append(sources, recoverySource{archivePath: archivePath, diskPath: path, identity: identity})
 		return nil
 	})
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	sort.Slice(sources, func(i, j int) bool { return sources[i].archivePath < sources[j].archivePath })
 
 	packFiles := make([]RecoveryFile, 0, len(meta.Packs))
 	for _, name := range meta.Packs {
-		identity, err := recoveryFileIdentity(name, filepath.Join(generationDir, name))
+		path := filepath.Join(generationDir, name)
+		if proven, ok := base.packFile(name, path); ok {
+			packFiles = append(packFiles, RecoveryFile{Path: name, Bytes: proven.Identity.Size, SHA256: proven.SHA256})
+			continue
+		}
+		identity, err := recoveryFileIdentityContext(ctx, name, path)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		packFiles = append(packFiles, identity)
 	}
 	sort.Slice(packFiles, func(i, j int) bool { return packFiles[i].Path < packFiles[j].Path })
-	return sources, packFiles, nil
+	return sources, packFiles, manifests, nil
 }
 
 func recoveryFileIdentity(archivePath string, diskPath string) (RecoveryFile, error) {
+	return recoveryFileIdentityContext(context.Background(), archivePath, diskPath)
+}
+
+func recoveryFileIdentityContext(ctx context.Context, archivePath string, diskPath string) (RecoveryFile, error) {
 	if !safeRecoveryPath(archivePath) {
 		return RecoveryFile{}, fmt.Errorf("unsafe pack recovery path %q", archivePath)
 	}
@@ -259,7 +276,7 @@ func recoveryFileIdentity(archivePath string, diskPath string) (RecoveryFile, er
 		return RecoveryFile{}, err
 	}
 	hasher := sha256.New()
-	bytesRead, copyErr := io.Copy(hasher, file)
+	bytesRead, copyErr := storage.CopyContext(ctx, hasher, file)
 	closeErr := file.Close()
 	if copyErr != nil {
 		return RecoveryFile{}, copyErr
@@ -281,7 +298,7 @@ func writeRecoveryBytes(archive *tar.Writer, path string, data []byte) error {
 	return nil
 }
 
-func writeRecoveryFile(archive *tar.Writer, source recoverySource) error {
+func writeRecoveryFile(ctx context.Context, archive *tar.Writer, source recoverySource) error {
 	header := &tar.Header{Name: source.archivePath, Mode: 0o600, Size: source.identity.Bytes, ModTime: time.Unix(0, 0)}
 	if err := archive.WriteHeader(header); err != nil {
 		return fmt.Errorf("write pack recovery header %s: %w", source.archivePath, err)
@@ -290,7 +307,7 @@ func writeRecoveryFile(archive *tar.Writer, source recoverySource) error {
 	if err != nil {
 		return err
 	}
-	written, copyErr := io.Copy(archive, file)
+	written, copyErr := storage.CopyContext(ctx, archive, file)
 	closeErr := file.Close()
 	if copyErr != nil {
 		return fmt.Errorf("write pack recovery data %s: %w", source.archivePath, copyErr)
@@ -351,17 +368,21 @@ func VerifyRecovery(ctx context.Context, storeDir string, generation string) (Re
 }
 
 func VerifyRecoveryDirectory(ctx context.Context, storeDir string, directory string) (RecoveryCatalog, error) {
+	return verifyRecoveryDirectory(ctx, directory, nil)
+}
+
+func verifyRecoveryDirectory(ctx context.Context, directory string, base *proofBase) (RecoveryCatalog, error) {
 	catalog, err := ReadRecoveryCatalog(directory)
 	if err != nil {
 		return RecoveryCatalog{}, err
 	}
-	if err := verifyRecoveryArchive(ctx, directory, catalog); err != nil {
+	if err := verifyRecoveryArchive(ctx, directory, catalog, base); err != nil {
 		return RecoveryCatalog{}, err
 	}
 	return catalog, nil
 }
 
-func verifyRecoveryArchive(ctx context.Context, generationDir string, catalog RecoveryCatalog) error {
+func verifyRecoveryArchive(ctx context.Context, generationDir string, catalog RecoveryCatalog, base *proofBase) error {
 	root, err := openPackGenerationRoot(generationDir)
 	if err != nil {
 		return err
@@ -371,10 +392,44 @@ func verifyRecoveryArchive(ctx context.Context, generationDir string, catalog Re
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := verifyRecoveryDiskFile(ctx, root, identity.Path, identity); err != nil {
+		path := filepath.Join(generationDir, identity.Path)
+		if proven, ok := base.packFile(identity.Path, path); ok {
+			if proven.SHA256 != identity.SHA256 || proven.Identity.Size != identity.Bytes {
+				return fmt.Errorf("verify recovery pack %s: size or SHA-256 mismatch", identity.Path)
+			}
+			continue
+		}
+		if err := verifyRecoveryDiskFileOnce(ctx, root, generationDir, identity); err != nil {
 			return fmt.Errorf("verify recovery pack %s: %w", identity.Path, err)
 		}
 	}
+	_, err = storage.CheckOnce(ctx, filepath.Join(generationDir, recoveryArchiveFilename), "recovery-archive", func() (string, error) {
+		return "", verifyRecoveryArchiveEntries(ctx, generationDir, catalog)
+	})
+	return err
+}
+
+// verifyRecoveryDiskFileOnce is verifyRecoveryDiskFile, answered from the
+// context's digest memo when the file is unchanged since it was hashed.
+func verifyRecoveryDiskFileOnce(ctx context.Context, root *os.Root, generationDir string, identity RecoveryFile) error {
+	path := filepath.Join(generationDir, identity.Path)
+	digest, err := storage.DigestOnce(ctx, path, func() (string, error) {
+		return identity.SHA256, verifyRecoveryDiskFile(ctx, root, identity.Path, identity)
+	})
+	if err != nil {
+		return err
+	}
+	info, err := root.Lstat(identity.Path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || digest != identity.SHA256 || info.Size() != identity.Bytes {
+		return errors.New("size or SHA-256 mismatch")
+	}
+	return nil
+}
+
+func verifyRecoveryArchiveEntries(ctx context.Context, generationDir string, catalog RecoveryCatalog) error {
 	expected := make(map[string]RecoveryFile, len(catalog.Files))
 	for _, identity := range catalog.Files {
 		expected[identity.Path] = identity
@@ -424,9 +479,14 @@ type verifiedRecoveryManifest struct {
 	identity RecoveryFile
 }
 
-func verifyRecoveryManifestArchive(ctx context.Context, generationDir string, catalog RecoveryCatalog, reader fold.ObjectReader) (map[string]verifiedRecoveryManifest, error) {
+// verifyRecoveryManifestArchive decodes and rebuilds the archived manifests
+// that proven does not already cover with the same bytes.
+func verifyRecoveryManifestArchive(ctx context.Context, generationDir string, catalog RecoveryCatalog, reader fold.ObjectReader, proven map[string]provenManifest) (map[string]verifiedRecoveryManifest, error) {
 	expected := make(map[string]RecoveryFile)
 	for _, identity := range catalog.Files {
+		if known, ok := proven[identity.Path]; ok && known.SHA256 == identity.SHA256 {
+			continue
+		}
 		if strings.HasPrefix(identity.Path, "manifests/") {
 			expected[identity.Path] = identity
 		}
@@ -481,8 +541,31 @@ func verifyRecoveryManifestArchive(ctx context.Context, generationDir string, ca
 	return verified, nil
 }
 
-func verifyRecoveryAndLiveManifests(ctx context.Context, storeDir string, generationDir string, catalog RecoveryCatalog, reader fold.ObjectReader) error {
-	archived, err := verifyRecoveryManifestArchive(ctx, generationDir, catalog, reader)
+// verifyRecoveryAndLiveManifests proves that generationDir alone rebuilds every
+// archived, live and managed manifest. proven names manifests already rebuilt
+// from this generation; a live file counts as proven only while it is unchanged.
+func verifyRecoveryAndLiveManifests(ctx context.Context, storeDir string, generationDir string, catalog RecoveryCatalog, reader fold.ObjectReader, proven map[string]provenManifest) error {
+	provenAt := func(path string) (provenManifest, bool) {
+		name, err := recoveryManifestName(storeDir, path)
+		if err != nil {
+			return provenManifest{}, false
+		}
+		known, ok := proven[name]
+		if !ok {
+			return provenManifest{}, false
+		}
+		identity, err := storage.IdentifyFile(path)
+		return known, err == nil && identity == known.Identity
+	}
+	// Only the archived copy of a manifest that is gone from the store is
+	// needed in memory below.
+	covered := make(map[string]provenManifest, len(proven))
+	for name, known := range proven {
+		if _, ok := provenAt(filepath.Join(storeDir, filepath.FromSlash(name))); ok {
+			covered[name] = known
+		}
+	}
+	archived, err := verifyRecoveryManifestArchive(ctx, generationDir, catalog, reader, covered)
 	if err != nil {
 		return err
 	}
@@ -503,6 +586,12 @@ func verifyRecoveryAndLiveManifests(ctx context.Context, storeDir string, genera
 		}
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("live manifest %s is not a regular file", path)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, ok := provenAt(path); ok {
+			return nil
 		}
 		manifest, err := fold.LoadManifestPath(path)
 		if err != nil {
@@ -538,6 +627,15 @@ func verifyRecoveryAndLiveManifests(ctx context.Context, storeDir string, genera
 		if statErr == nil {
 			if !info.Mode().IsRegular() {
 				return fmt.Errorf("managed manifest %s is not a regular file", state.SessionID)
+			}
+			if known, ok := provenAt(target); ok {
+				if known.SHA256 != state.ManifestSHA256 {
+					return fmt.Errorf("managed manifest bytes differ from state for session %s", state.SessionID)
+				}
+				if known.SessionID != state.SessionID || known.SourceBytes != state.BaseBytes || known.SourceSHA256 != state.BaseSHA256 {
+					return fmt.Errorf("managed manifest identity differs for session %s", state.SessionID)
+				}
+				continue
 			}
 			identity, err := recoveryFileIdentity(archivePath, target)
 			if err != nil {
@@ -1222,15 +1320,27 @@ func readPublishedMarker(generationDir string) (PublishedGeneration, error) {
 }
 
 func readPublishedGeneration(generationDir string) (PublishedGeneration, error) {
+	return readPublishedGenerationContext(context.Background(), generationDir)
+}
+
+func readPublishedGenerationContext(ctx context.Context, generationDir string) (PublishedGeneration, error) {
 	marker, err := readPublishedMarker(generationDir)
 	if err != nil {
 		return PublishedGeneration{}, err
 	}
-	recovery, err := recoveryFileIdentity(recoveryArchiveFilename, filepath.Join(generationDir, recoveryArchiveFilename))
+	path := filepath.Join(generationDir, recoveryArchiveFilename)
+	digest, err := storage.DigestOnce(ctx, path, func() (string, error) {
+		identity, err := recoveryFileIdentityContext(ctx, recoveryArchiveFilename, path)
+		return identity.SHA256, err
+	})
 	if err != nil {
 		return PublishedGeneration{}, err
 	}
-	if recovery.Bytes != marker.RecoveryBytes || recovery.SHA256 != marker.RecoverySHA256 {
+	info, err := os.Stat(path)
+	if err != nil {
+		return PublishedGeneration{}, err
+	}
+	if info.Size() != marker.RecoveryBytes || digest != marker.RecoverySHA256 {
 		return PublishedGeneration{}, errors.New("published marker does not match the recovery archive")
 	}
 	return marker, nil
@@ -1417,7 +1527,7 @@ func promotePublishedGenerationLocked(ctx context.Context, storeDir string, mark
 	if err != nil {
 		return "", fmt.Errorf("open authoritative pack generation: %w", err)
 	}
-	verifyErr := verifyRecoveryAndLiveManifests(ctx, storeDir, directory, catalog, resolver)
+	verifyErr := verifyRecoveryAndLiveManifests(ctx, storeDir, directory, catalog, resolver, nil)
 	closeErr := resolver.Close()
 	if err := errors.Join(verifyErr, closeErr); err != nil {
 		return "", err
@@ -1576,7 +1686,7 @@ func migrateLegacyCurrentPublication(ctx context.Context, storeDir string, gener
 	}
 	catalog, err := VerifyRecovery(ctx, storeDir, generation)
 	if errors.Is(err, os.ErrNotExist) {
-		if writeErr := writeLegacyGenerationRecoveryArchive(storeDir, directory); writeErr != nil {
+		if writeErr := writeLegacyGenerationRecoveryArchive(ctx, storeDir, directory); writeErr != nil {
 			return "", 0, writeErr
 		}
 		catalog, err = VerifyRecovery(ctx, storeDir, generation)
@@ -1588,10 +1698,10 @@ func migrateLegacyCurrentPublication(ctx context.Context, storeDir string, gener
 	if err != nil {
 		return "", 0, err
 	}
-	_, verifyErr := verifyRecoveryManifestArchive(ctx, directory, catalog, resolver)
+	_, verifyErr := verifyRecoveryManifestArchive(ctx, directory, catalog, resolver, nil)
 	closeErr := resolver.Close()
 	if errors.Is(verifyErr, ErrObjectNotPacked) {
-		if writeErr := writeLegacyGenerationRecoveryArchive(storeDir, directory); writeErr != nil {
+		if writeErr := writeLegacyGenerationRecoveryArchive(ctx, storeDir, directory); writeErr != nil {
 			return "", 0, errors.Join(closeErr, writeErr)
 		}
 		catalog, err = VerifyRecovery(ctx, storeDir, generation)
@@ -1602,7 +1712,7 @@ func migrateLegacyCurrentPublication(ctx context.Context, storeDir string, gener
 		if err != nil {
 			return "", 0, errors.Join(closeErr, err)
 		}
-		_, verifyErr = verifyRecoveryManifestArchive(ctx, directory, catalog, resolver)
+		_, verifyErr = verifyRecoveryManifestArchive(ctx, directory, catalog, resolver, nil)
 		closeErr = errors.Join(closeErr, resolver.Close())
 	}
 	if err := errors.Join(verifyErr, closeErr); err != nil {

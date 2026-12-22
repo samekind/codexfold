@@ -1122,6 +1122,14 @@ func TestFSEnrollmentApplyBatchesDaemonFoldsBeforeOnePackBuild(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { runEnrollmentCommand = oldRunner })
+	oldHealthProbe := enrollmentStorageHealthProbe
+	enrollmentStorageHealthProbe = func(context.Context, string) error {
+		if len(events) != 0 {
+			events = append(events, "health probe")
+		}
+		return nil
+	}
+	t.Cleanup(func() { enrollmentStorageHealthProbe = oldHealthProbe })
 	oldGC := runEnrollmentStorageGC
 	runEnrollmentStorageGC = func(context.Context, string) (storage.StorageGCResult, error) {
 		return storage.StorageGCResult{}, nil
@@ -1137,7 +1145,7 @@ func TestFSEnrollmentApplyBatchesDaemonFoldsBeforeOnePackBuild(t *testing.T) {
 	}
 	if len(events) < 5 || events[0] != "enroll" || events[1] != "enroll" ||
 		!strings.HasPrefix(events[2], "pack build") || !strings.HasPrefix(events[3], "pack doctor") ||
-		!strings.HasPrefix(events[4], "doctor") {
+		events[4] != "health probe" {
 		t.Fatalf("batch enrollment order = %#v", events)
 	}
 	packBuilds := 0

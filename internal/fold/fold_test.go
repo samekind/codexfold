@@ -193,8 +193,8 @@ func TestFoldRejectsSourceMutationBeforeManifestCommit(t *testing.T) {
 	if gcErr != nil {
 		t.Fatalf("GC dry-run returned error: %v", gcErr)
 	}
-	if gc.OrphanCount == 0 {
-		t.Fatalf("expected pre-commit objects to be reported as orphans: %#v", gc)
+	if gc.OrphanCount != 0 {
+		t.Fatalf("a fold that stopped before its manifest left objects behind: %#v", gc)
 	}
 }
 
