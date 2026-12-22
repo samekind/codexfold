@@ -756,19 +756,6 @@ func newFSServeCommand() *cobra.Command {
 				if err := filesystem.RecoverNativeAppendTransactions(); err != nil {
 					return fmt.Errorf("recover native append transactions: %w", err)
 				}
-				// A damaged rollout must never keep the mount down: repair it,
-				// and report anything that cannot be repaired rather than exit.
-				preflight, err := filesystem.RepairNativeWriterRollouts(command.Context())
-				if err != nil {
-					return fmt.Errorf("validate native writer rollouts: %w", err)
-				}
-				for _, repair := range preflight.Repairs {
-					_, _ = fmt.Fprintf(command.ErrOrStderr(), "native writer preflight repaired %s: removed %d damaged range(s), %d byte(s) from offset %d, added_final_newline=%t; original bytes kept in %s\n",
-						repair.Path, repair.RemovedRanges, repair.RemovedBytes, repair.FirstDamagedAt, repair.AddedFinalLF, repair.QuarantinePath)
-				}
-				for _, issue := range preflight.Issues {
-					_, _ = fmt.Fprintf(command.ErrOrStderr(), "native writer preflight could not fix %s: %s; serving it unchanged\n", issue.Path, issue.Message)
-				}
 			}
 			// Session-load incidents are the only place a client I/O error can be
 			// correlated with the store transition that caused it, so they are
