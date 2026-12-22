@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -550,12 +551,16 @@ func TestNativeFSKitSupervisorKeepsPublishingWhileReconciliationStalls(t *testin
 type probeDeadlineNativeFSKitOperations struct {
 	timeOut     atomic.Bool
 	daemonErr   atomic.Bool
+	daemonSlow  atomic.Bool
 	timedOut    chan struct{}
 	daemonCalls atomic.Int64
 }
 
 func (p *probeDeadlineNativeFSKitOperations) DaemonHealthy(context.Context, string) error {
 	p.daemonCalls.Add(1)
+	if p.daemonSlow.Load() {
+		return fmt.Errorf("connect to FSKit daemon: %w", os.ErrDeadlineExceeded)
+	}
 	if p.daemonErr.Load() {
 		return errors.New("connect to FSKit daemon: i/o timeout")
 	}
@@ -636,6 +641,40 @@ func TestNativeFSKitSupervisorDoesNotReportProbeDeadlineAsRecoveryWhileBackendAn
 
 	// A backend that stops answering is a real outage and must still be reported.
 	operations.daemonErr.Store(true)
+	awaitNativeFSKitSupervisorState(t, statusPath, "recovering")
+}
+
+func TestNativeFSKitSupervisorReportsOnlySustainedSilence(t *testing.T) {
+	statusPath := filepath.Join(t.TempDir(), "supervisor.json")
+	operations := &probeDeadlineNativeFSKitOperations{timedOut: make(chan struct{}, 1)}
+	var events atomic.Int64
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunNativeFSKitSupervisor(ctx, NativeFSKitSupervisorOptions{
+			ResourcePath: "/tmp/resource", MountPoint: "/tmp/mount", StatusPath: statusPath,
+			Interval: 5 * time.Millisecond, ProbeTimeout: time.Millisecond, SilenceTimeout: time.Second,
+			Operations: operations, Event: func(string) { events.Add(1) },
+		})
+	}()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("supervisor shutdown: %v", err)
+		}
+	}()
+	awaitNativeFSKitSupervisorState(t, statusPath, "healthy")
+
+	operations.daemonSlow.Store(true)
+	time.Sleep(200 * time.Millisecond)
+	operations.daemonSlow.Store(false)
+	snapshot, err := fskitstatus.Read(statusPath)
+	if err != nil || snapshot.State != "healthy" || events.Load() != 0 {
+		t.Fatalf("a short run of slow probes was reported: state=%q events=%d err=%v", snapshot.State, events.Load(), err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	operations.daemonSlow.Store(true)
 	awaitNativeFSKitSupervisorState(t, statusPath, "recovering")
 }
 

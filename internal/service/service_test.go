@@ -94,8 +94,8 @@ func TestRenderLaunchdNativeFSKitSeparatesDaemonAndSupervisor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenderLaunchdSupervisor: %v", err)
 	}
-	if !strings.Contains(string(supervisor), "<key>ProcessType</key>\n  <string>Background</string>") {
-		t.Fatalf("native supervisor is not background:\n%s", supervisor)
+	if !strings.Contains(string(supervisor), "<key>ProcessType</key>\n  <string>Standard</string>") {
+		t.Fatalf("native supervisor does not run at normal priority:\n%s", supervisor)
 	}
 	text := string(supervisor)
 	for _, required := range []string{

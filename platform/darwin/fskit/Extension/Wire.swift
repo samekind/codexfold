@@ -231,7 +231,7 @@ final class FrontendStatusWriter {
 }
 
 final class BackendRecoveryCoordinator {
-    typealias Reconnect = (_ deadline: Date) throws -> UInt64
+    typealias Reconnect = (_ deadline: AwakeDeadline) throws -> UInt64
 
     private let condition = NSCondition()
     private let mountID: String
@@ -286,13 +286,13 @@ final class BackendRecoveryCoordinator {
 
     @discardableResult
     func recover(
-        noLaterThan callerDeadline: Date,
+        noLaterThan callerDeadline: AwakeDeadline,
         after transportError: any Error,
         reconnect: Reconnect
     ) throws -> UInt64 {
         let runID: UInt64
         let startedAt: Date
-        let deadline: Date
+        let deadline: AwakeDeadline
         let incidentID: String
         var leader = false
 
@@ -317,7 +317,7 @@ final class BackendRecoveryCoordinator {
                 startedAt = attemptStartedAt
                 incidentID = UUID().uuidString.lowercased()
             }
-            deadline = min(callerDeadline, attemptStartedAt.addingTimeInterval(timeout))
+            deadline = min(callerDeadline, .after(timeout))
             leader = true
         }
         condition.unlock()
@@ -326,10 +326,11 @@ final class BackendRecoveryCoordinator {
             // Followers share the leader's bounded attempt. A caller whose
             // own deadline is far away must not stay parked in an FSKit reply
             // after that attempt has already failed or been forgotten.
-            return try waitForCompletion(of: runID, noLaterThan: min(callerDeadline, Date().addingTimeInterval(timeout)))
+            return try waitForCompletion(of: runID, noLaterThan: min(callerDeadline, .after(timeout)))
         }
 
         let initialError = transportErrorSummary(transportError)
+        let recoveryDeadlineAt = Date().addingTimeInterval(deadline.remaining)
         publishStatus(FrontendRecoveryStatus(
             state: .recovering,
             updatedAt: startedAt,
@@ -338,14 +339,14 @@ final class BackendRecoveryCoordinator {
             mountID: mountID,
             generation: currentGeneration(),
             recoveryStartedAt: startedAt,
-            recoveryDeadlineAt: deadline,
+            recoveryDeadlineAt: recoveryDeadlineAt,
             elapsedMilliseconds: 0,
             lastTransportError: initialError,
             incidentID: incidentID
         ))
 
         var lastError: any Error = transportError
-        while Date() < deadline {
+        while !deadline.hasPassed {
             do {
                 let recoveredGeneration = try reconnect(deadline)
                 let finishedAt = Date()
@@ -357,7 +358,7 @@ final class BackendRecoveryCoordinator {
                     mountID: mountID,
                     generation: recoveredGeneration,
                     recoveryStartedAt: startedAt,
-                    recoveryDeadlineAt: deadline,
+                    recoveryDeadlineAt: recoveryDeadlineAt,
                     elapsedMilliseconds: Self.elapsedMilliseconds(from: startedAt, to: finishedAt),
                     lastTransportError: initialError,
                     incidentID: incidentID
@@ -368,9 +369,9 @@ final class BackendRecoveryCoordinator {
                 lastError = error
             }
 
-            let now = Date()
-            guard now < deadline else { break }
-            Thread.sleep(forTimeInterval: min(retryDelay, deadline.timeIntervalSince(now)))
+            let remaining = deadline.remaining
+            guard remaining > 0 else { break }
+            Thread.sleep(forTimeInterval: min(retryDelay, remaining))
         }
 
         let failedAt = Date()
@@ -382,7 +383,7 @@ final class BackendRecoveryCoordinator {
             mountID: mountID,
             generation: currentGeneration(),
             recoveryStartedAt: startedAt,
-            recoveryDeadlineAt: deadline,
+            recoveryDeadlineAt: recoveryDeadlineAt,
             elapsedMilliseconds: Self.elapsedMilliseconds(from: startedAt, to: failedAt),
             lastTransportError: transportErrorSummary(lastError),
             incidentID: incidentID
@@ -398,13 +399,14 @@ final class BackendRecoveryCoordinator {
         condition.unlock()
     }
 
-    private func waitForCompletion(of runID: UInt64, noLaterThan deadline: Date) throws -> UInt64 {
+    private func waitForCompletion(of runID: UInt64, noLaterThan deadline: AwakeDeadline) throws -> UInt64 {
         condition.lock()
         defer { condition.unlock() }
         while completed[runID] == nil {
-            guard condition.wait(until: deadline) else {
+            guard !deadline.hasPassed else {
                 throw POSIXError(.ETIMEDOUT)
             }
+            _ = condition.wait(until: Date().addingTimeInterval(deadline.remaining))
         }
         return try completed[runID]!.get()
     }
@@ -1262,11 +1264,11 @@ final class DaemonClient {
         stateLock.withLock { epoch }
     }
 
-    func openBinding(_ path: String, flags: Int32, noLaterThan deadline: Date? = nil) throws -> DaemonOpenBinding {
+    func openBinding(_ path: String, flags: Int32, noLaterThan deadline: AwakeDeadline? = nil) throws -> DaemonOpenBinding {
         guard flags & (O_CREAT | O_EXCL | O_TRUNC) == 0 else {
             throw POSIXError(.EINVAL)
         }
-        let operationDeadline = deadline ?? Date().addingTimeInterval(frontendRecoveryTimeout)
+        let operationDeadline = deadline ?? .after(frontendRecoveryTimeout)
         var attempts = 0
         while attempts < 8 {
             let connectionSnapshot = try makeConnection(noLaterThan: operationDeadline)
@@ -1307,7 +1309,7 @@ final class DaemonClient {
     func recover(
         after error: any Error,
         observedEpoch: UInt64,
-        noLaterThan deadline: Date
+        noLaterThan deadline: AwakeDeadline
     ) throws {
         guard isWireTransportError(error) || (error as? POSIXError)?.code == .EBADF else {
             throw error
@@ -1395,7 +1397,7 @@ final class DaemonClient {
     }
 
     func create(_ path: String, flags: Int32) throws -> (WireConnection, UInt64, WireEntry) {
-        let deadline = Date().addingTimeInterval(frontendRecoveryTimeout)
+        let deadline = AwakeDeadline.after(frontendRecoveryTimeout)
         let connectionSnapshot = try makeConnection(noLaterThan: deadline)
         let connection = connectionSnapshot.connection
         var writer = WireWriter()
@@ -1631,10 +1633,10 @@ final class DaemonClient {
     private func withReadOnlyControl<T>(
         _ operation: (WireConnection) throws -> T
     ) throws -> T {
-        let deadline = Date().addingTimeInterval(frontendRecoveryTimeout)
+        let deadline = AwakeDeadline.after(frontendRecoveryTimeout)
         var attempts = 0
         var lastTransportError: (any Error)?
-        while attempts < 8, Date() <= deadline {
+        while attempts < 8, !deadline.hasPassed {
             let current = snapshot()
             do {
                 let result = try operation(current.control)
@@ -1656,7 +1658,7 @@ final class DaemonClient {
     private func withMutationControl<T>(
         _ operation: (WireConnection) throws -> T
     ) throws -> T {
-        let deadline = Date().addingTimeInterval(frontendRecoveryTimeout)
+        let deadline = AwakeDeadline.after(frontendRecoveryTimeout)
         let current = snapshot()
         do {
             return try operation(current.control)
@@ -1668,10 +1670,10 @@ final class DaemonClient {
         }
     }
 
-    private func makeConnection(noLaterThan deadline: Date) throws -> (connection: WireConnection, epoch: UInt64) {
+    private func makeConnection(noLaterThan deadline: AwakeDeadline) throws -> (connection: WireConnection, epoch: UInt64) {
         var attempts = 0
         var lastTransportError: (any Error)?
-        while attempts < 8, Date() <= deadline {
+        while attempts < 8, !deadline.hasPassed {
             let current = snapshot()
             do {
                 let connection = try WireConnection(descriptor: current.descriptor)
@@ -1697,9 +1699,9 @@ final class DaemonClient {
         }
     }
 
-    private func reconnect(noLaterThan deadline: Date) throws -> UInt64 {
+    private func reconnect(noLaterThan deadline: AwakeDeadline) throws -> UInt64 {
         guard let resourceURL else { throw POSIXError(.ENOTRECOVERABLE) }
-        let remaining = deadline.timeIntervalSinceNow
+        let remaining = deadline.remaining
         guard remaining > 0 else { throw POSIXError(.ETIMEDOUT) }
         let refreshedDescriptor = try WireDescriptor(resourceURL: resourceURL)
         let refreshedControl = try WireConnection(

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -63,9 +64,12 @@ type NativeFSKitSupervisorOptions struct {
 	MountObservationInterval time.Duration
 	ProbeTimeout             time.Duration
 	RecoveryTimeout          time.Duration
-	StatusPath               string
-	Operations               NativeFSKitOperations
-	Event                    func(string)
+	// SilenceTimeout is how long probes may run out of time in a row before
+	// that counts as an outage.
+	SilenceTimeout time.Duration
+	StatusPath     string
+	Operations     NativeFSKitOperations
+	Event          func(string)
 }
 
 type nativeFSKitSupervisorStatusTracker struct {
@@ -189,6 +193,9 @@ func RunNativeFSKitSupervisor(ctx context.Context, options NativeFSKitSupervisor
 	if options.MountObservationInterval <= 0 {
 		options.MountObservationInterval = 5 * options.Interval
 	}
+	if options.SilenceTimeout <= 0 {
+		options.SilenceTimeout = 10 * time.Second
+	}
 	if options.RecoveryTimeout <= 0 {
 		options.RecoveryTimeout = 15 * time.Second
 	}
@@ -282,10 +289,21 @@ func reconcileNativeFSKitContinuously(
 	ticker := time.NewTicker(options.Interval)
 	defer ticker.Stop()
 	observed := &nativeFSKitMountObservation{validFor: options.MountObservationInterval}
+	var silentSince time.Time
 	for {
+		started := time.Now()
 		err := reconcileNativeFSKit(ctx, options, operations, observed)
+		if !ranOutOfTime(err) {
+			silentSince = time.Time{}
+		} else if silentSince.IsZero() {
+			silentSince = started
+		}
 		var observation nativeFSKitSupervisorObservation
 		switch {
+		case !silentSince.IsZero() && time.Since(silentSince) < options.SilenceTimeout:
+			// On a loaded machine this process can wait longer for a turn on the
+			// CPU than its probe allows, and then even a write of a few bytes to
+			// a local socket times out. That says nothing about the backend.
 		case errors.Is(err, ErrNativeFSKitMountProbeInProgress),
 			errors.Is(err, ErrNativeFSKitMountProbeInconclusive):
 			// A previous non-cancellable kernel mount-table lookup still owns the
@@ -316,6 +334,13 @@ func reconcileNativeFSKitContinuously(
 		case <-ticker.C:
 		}
 	}
+}
+
+func ranOutOfTime(err error) bool {
+	if errors.Is(err, ErrNativeFSKitMountProbeInProgress) || errors.Is(err, ErrNativeFSKitMountProbeInconclusive) {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)
 }
 
 func writeNativeFSKitSupervisorStatus(
@@ -407,9 +432,12 @@ func reconcileNativeFSKit(
 		// that runs out of time. Ask the backend directly instead: a reachable
 		// daemon means file operations are being served and the probe was merely
 		// slow, so keep the last conclusive observation.
-		if errors.Is(mountErr, context.DeadlineExceeded) &&
-			operations.DaemonHealthy(ctx, options.ResourcePath) == nil {
-			return ErrNativeFSKitMountProbeInconclusive
+		if errors.Is(mountErr, context.DeadlineExceeded) {
+			daemonErr := operations.DaemonHealthy(ctx, options.ResourcePath)
+			if daemonErr == nil {
+				return ErrNativeFSKitMountProbeInconclusive
+			}
+			return fmt.Errorf("FSKit daemon unavailable: %w", daemonErr)
 		}
 		return fmt.Errorf("probe native FSKit mount before reconciliation: %w", mountErr)
 	}

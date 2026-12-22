@@ -2269,6 +2269,9 @@ final class StatusStore: ObservableObject {
 
     private let appGroupURL: URL?
     private let now: () -> Date
+    private let asleep: () -> TimeInterval
+    private var lastAsleep: TimeInterval
+    private var wokeAt: Date?
     private let monitorDaemonStatus: Bool
     private let alertsBeforeRuntimeObserved: Bool
     private let recordsHistory: Bool
@@ -2296,10 +2299,13 @@ final class StatusStore: ObservableObject {
         recordsHistory: Bool = true,
         enrollmentStoreURL: URL? = nil,
         availableDiskBytes: @escaping (URL) -> Int64? = RuntimeDiskSpaceMonitor.availableBytes,
-        now: @escaping () -> Date = Date.init
+        now: @escaping () -> Date = Date.init,
+        asleep: @escaping () -> TimeInterval = { AwakeTime.asleep }
     ) {
         self.appGroupURL = appGroupURL
         self.now = now
+        self.asleep = asleep
+        lastAsleep = asleep()
         self.monitorDaemonStatus = monitorDaemonStatus
         self.alertsBeforeRuntimeObserved = alertsBeforeRuntimeObserved
         self.recordsHistory = recordsHistory
@@ -2394,7 +2400,8 @@ final class StatusStore: ObservableObject {
         let observedAt = now()
         let loaded = loadStatuses(at: observedAt)
         hasObservedRuntime = hasObservedRuntime || loaded.hasRuntimeEvidence
-        let monitorsRuntime = alertsBeforeRuntimeObserved || hasObservedRuntime
+        let settling = isSettlingAfterWake(at: observedAt)
+        let monitorsRuntime = (alertsBeforeRuntimeObserved || hasObservedRuntime) && !settling
         components = loaded.components
         lastReadAt = observedAt
         currentActivity = updateIOActivity()
@@ -2428,7 +2435,7 @@ final class StatusStore: ObservableObject {
                 at: observedAt
             )
             : nil
-        let incidentUpdate = incidentTracker.evaluate(
+        let incidentUpdate = settling ? nil : incidentTracker.evaluate(
             frontend: frontend,
             storagePressure: pressure,
             managed: managed,
@@ -2469,6 +2476,21 @@ final class StatusStore: ObservableObject {
             onIncident?(incidentUpdate)
         }
         onChange?()
+    }
+
+    /// Every report is as old as the sleep when the Mac wakes. The services
+    /// need a moment to publish new ones before silence means anything.
+    private func isSettlingAfterWake(at observedAt: Date) -> Bool {
+        let total = asleep()
+        if total - lastAsleep > 1 { wokeAt = observedAt }
+        lastAsleep = total
+        guard let wokeAt else { return false }
+        let elapsed = observedAt.timeIntervalSince(wokeAt)
+        guard elapsed >= 0, elapsed < 30 else {
+            self.wokeAt = nil
+            return false
+        }
+        return true
     }
 
     func reportHostNotice(_ message: String?) {

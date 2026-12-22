@@ -1262,6 +1262,54 @@ final class StatusHistoryTests: XCTestCase {
         XCTAssertFalse(store.hasTrustedHealthyBaseline, "stale healthy files must not clear acknowledgements or close old history")
     }
 
+    @MainActor
+    func testSleepIsNotCountedAsAnOutage() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = root.appendingPathComponent("status")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let managed = directory.appendingPathComponent("managed.json")
+        let started = Date(timeIntervalSince1970: 10_000)
+        var now = started
+        var asleep: TimeInterval = 500
+        func publish(_ state: String, _ sequence: UInt64) throws {
+            try writeManagedStatus(
+                to: managed, state: state, updatedAt: now, sequence: sequence,
+                incidentID: "blip", recoveryStartedAt: started
+            )
+        }
+        let store = StatusStore(appGroupURL: root, recordsHistory: false, now: { now }, asleep: { asleep })
+
+        // One second into a blip the Mac sleeps for an hour.
+        now += 1
+        try publish("recovering", 1)
+        store.refresh()
+        now += 3600
+        asleep += 3600
+        store.refresh()
+        XCTAssertNil(store.currentIncident, "an hour asleep was reported as an hour of outage")
+        now += 2
+        try publish("healthy", 2)
+        store.refresh()
+        now += 60
+        try publish("healthy", 3)
+        store.refresh()
+        XCTAssertNil(store.currentIncident)
+
+        // A failure that is still there after the wake is reported.
+        now += 1
+        try publish("recovering", 4)
+        store.refresh()
+        now += 3600
+        asleep += 3600
+        for sequence in UInt64(5)...45 {
+            now += 1
+            try publish("recovering", sequence)
+            store.refresh()
+        }
+        XCTAssertNotNil(store.currentIncident, "a lasting failure was never reported")
+    }
+
     func testStatusStoreReadsPublishedStorageAndPersistsAHistoryPoint() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("codexfold-storage-history-\(UUID().uuidString)", isDirectory: true)

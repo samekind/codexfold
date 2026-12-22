@@ -13,6 +13,7 @@
 		31519F9D07327E58EADCE9AB /* ReadAheadDecision.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D1F01CA40798E56411384CC /* ReadAheadDecision.swift */; };
 		35EFE7B3725EB18A3295A026 /* EnrollmentControlTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD2247732B6618AA3001C004 /* EnrollmentControlTests.swift */; };
 		3B24746FD5E596D0511372DB /* CodexFoldIncidentMonitor in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = E02C92E4D4218DF5F14CE165 /* CodexFoldIncidentMonitor */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		3D4B46AB079125DBCF7319F0 /* AwakeTime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 454D3D7C76EAD7F36F9C04EA /* AwakeTime.swift */; };
 		3EF56420169A31AF48024389 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A16429B9F847F716D1C76DC /* AppDelegate.swift */; };
 		426379E23B9A1AFED16F0937 /* DurableAppGroupFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B372BEA7948BF76AB0EC35A /* DurableAppGroupFile.swift */; };
 		42EF2EEC88C5DED699EA0902 /* EnrollmentControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4D0C15348FB9611175F51EC /* EnrollmentControl.swift */; };
@@ -22,6 +23,7 @@
 		56496F9C40A1D2351C06DE5E /* ResidencyConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 104B2BB8741B08CB7C0922EC /* ResidencyConfiguration.swift */; };
 		5A3E15ED0688984A0382281F /* Host.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0299A73CFDD46513958B3173 /* Host.swift */; };
 		6143C972E3993BF09AE585C9 /* IncidentPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F1A0AA13077222EA426E43C /* IncidentPresentation.swift */; };
+		62DDAAA96F5E6B64D622455B /* AwakeTime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 454D3D7C76EAD7F36F9C04EA /* AwakeTime.swift */; };
 		6606B187E595E42CD7584CA4 /* StatusViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 480E49A3010F0EE3C67C3EE1 /* StatusViews.swift */; };
 		662F395DE6DC7E0DB1192A55 /* IncidentPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F1A0AA13077222EA426E43C /* IncidentPresentation.swift */; };
 		68399BE2088A0EB8A09E1D50 /* XCTest.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D51257DA9412E8D619331A65 /* XCTest.framework */; };
@@ -37,9 +39,11 @@
 		BEF25DAE1E92E442DB771940 /* EnrollmentControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4D0C15348FB9611175F51EC /* EnrollmentControl.swift */; };
 		C90CD99DB351C756EB0E7BB5 /* CodexFoldIncidentMonitor.plist in CopyFiles */ = {isa = PBXBuildFile; fileRef = D2CB59DC1709B5B78BA6397E /* CodexFoldIncidentMonitor.plist */; };
 		C923F2EAEFD070DA33D26E58 /* DurableAppGroupFileTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6EF4D4AABC87888341A8F9E6 /* DurableAppGroupFileTests.swift */; };
+		CBD84BA8E723522379114DB4 /* AwakeTime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 454D3D7C76EAD7F36F9C04EA /* AwakeTime.swift */; };
 		D146B22FE62339A25BA1F531 /* CodexFoldFSKitModule.appex in Embed ExtensionKit Extensions */ = {isa = PBXBuildFile; fileRef = 0EB68F3D6D26A8642A137511 /* CodexFoldFSKitModule.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		D9A1DBBF0387421FB21C0E54 /* DurableAppGroupFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B372BEA7948BF76AB0EC35A /* DurableAppGroupFile.swift */; };
 		DF0639DD8795703691C4CA29 /* StatusViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 480E49A3010F0EE3C67C3EE1 /* StatusViews.swift */; };
+		E08F4F96E224EC78FCFA14E8 /* AwakeTime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 454D3D7C76EAD7F36F9C04EA /* AwakeTime.swift */; };
 		E1AF4286C3C4F2A879050507 /* Localization.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4CB65E9E7A527A2D26907E7 /* Localization.swift */; };
 		E2B75A9EA23B294894920CC6 /* DurableAppGroupFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B372BEA7948BF76AB0EC35A /* DurableAppGroupFile.swift */; };
 		E7D6B3519F924FB0C2D357FD /* DurableAppGroupFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B372BEA7948BF76AB0EC35A /* DurableAppGroupFile.swift */; };
@@ -113,6 +117,7 @@
 		2F1A0AA13077222EA426E43C /* IncidentPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IncidentPresentation.swift; sourceTree = "<group>"; };
 		2F6F8A99D9E0A9A2837607BC /* IncidentPresentationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IncidentPresentationTests.swift; sourceTree = "<group>"; };
 		442319991E8D02494E8E8966 /* Wire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Wire.swift; sourceTree = "<group>"; };
+		454D3D7C76EAD7F36F9C04EA /* AwakeTime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AwakeTime.swift; sourceTree = "<group>"; };
 		45646F5D9CFE136ED2DC3D6E /* CodexFoldFSKitModule.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CodexFoldFSKitModule.entitlements; sourceTree = "<group>"; };
 		480E49A3010F0EE3C67C3EE1 /* StatusViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusViews.swift; sourceTree = "<group>"; };
 		5D1F01CA40798E56411384CC /* ReadAheadDecision.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadAheadDecision.swift; sourceTree = "<group>"; };
@@ -221,6 +226,7 @@
 		CE7AC8434C2FD61BDFB43D03 /* Shared */ = {
 			isa = PBXGroup;
 			children = (
+				454D3D7C76EAD7F36F9C04EA /* AwakeTime.swift */,
 				7B372BEA7948BF76AB0EC35A /* DurableAppGroupFile.swift */,
 				5D1F01CA40798E56411384CC /* ReadAheadDecision.swift */,
 			);
@@ -319,7 +325,7 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
-				LastUpgradeCheck = 1430;
+				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					00016AAD22571AA1F375B40A = {
 						DevelopmentTeam = Y987FUR837;
@@ -367,6 +373,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				3EF56420169A31AF48024389 /* AppDelegate.swift in Sources */,
+				3D4B46AB079125DBCF7319F0 /* AwakeTime.swift in Sources */,
 				D9A1DBBF0387421FB21C0E54 /* DurableAppGroupFile.swift in Sources */,
 				F4C46EE7F8491E6BD3147F64 /* EnrollmentControl.swift in Sources */,
 				5A3E15ED0688984A0382281F /* Host.swift in Sources */,
@@ -382,6 +389,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				62DDAAA96F5E6B64D622455B /* AwakeTime.swift in Sources */,
 				426379E23B9A1AFED16F0937 /* DurableAppGroupFile.swift in Sources */,
 				C923F2EAEFD070DA33D26E58 /* DurableAppGroupFileTests.swift in Sources */,
 				42EF2EEC88C5DED699EA0902 /* EnrollmentControl.swift in Sources */,
@@ -403,6 +411,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				CBD84BA8E723522379114DB4 /* AwakeTime.swift in Sources */,
 				8EE5BB4AACB30CF1EB309212 /* BackendRecoveryTests.swift in Sources */,
 				E7D6B3519F924FB0C2D357FD /* DurableAppGroupFile.swift in Sources */,
 				54CC8E546672A2B2EB8778AE /* ProfileModule.swift in Sources */,
@@ -416,6 +425,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E08F4F96E224EC78FCFA14E8 /* AwakeTime.swift in Sources */,
 				E2B75A9EA23B294894920CC6 /* DurableAppGroupFile.swift in Sources */,
 				BEF25DAE1E92E442DB771940 /* EnrollmentControl.swift in Sources */,
 				1126078CAC05FE1CFC3F31C0 /* IncidentMonitorMain.swift in Sources */,

@@ -131,12 +131,15 @@ func (t *nativeFSKitDaemonStatusTracker) snapshot(
 	if t.observationSequence != ^uint64(0) {
 		t.observationSequence++
 	}
-	now := time.Now().UTC()
-	blocked, hasBlocked := options.requestHealth.stalled(now)
+	// UTC drops the monotonic reading, which does not advance during sleep: a
+	// request open across an hour's sleep would look an hour old.
+	awake := time.Now()
+	now := awake.UTC()
+	blocked, hasBlocked := options.requestHealth.stalled(awake)
 	if state == "healthy" && hasBlocked {
 		state = "recovering"
 		summary = "A session file operation has not completed within 10 seconds"
-		detail = fmt.Sprintf("operation=%s waiting=%s; existing routes remain mounted", nativeFSKitOperationName(blocked.op), now.Sub(blocked.started).Round(time.Millisecond))
+		detail = fmt.Sprintf("operation=%s waiting=%s; existing routes remain mounted", nativeFSKitOperationName(blocked.op), awake.Sub(blocked.started).Round(time.Millisecond))
 	}
 	unhealthy := state != "healthy"
 	if unhealthy && t.incidentID == "" {

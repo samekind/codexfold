@@ -30,6 +30,7 @@ targets:
           copyFiles:
             destination: wrapper
             subpath: Contents/Library/LaunchAgents
+      - path: Shared/AwakeTime.swift
       - path: Shared/DurableAppGroupFile.swift
     settings:
       base:
@@ -54,6 +55,7 @@ targets:
       - path: Host/Localization.swift
       - path: Host/StatusViews.swift
       - path: Host/EnrollmentControl.swift
+      - path: Shared/AwakeTime.swift
       - path: Shared/DurableAppGroupFile.swift
     settings:
       base:
@@ -73,6 +75,7 @@ targets:
       - path: Host/EnrollmentControl.swift
       - path: Host/IncidentPresentation.swift
       - path: Host/ResidencyConfiguration.swift
+      - path: Shared/AwakeTime.swift
       - path: Shared/DurableAppGroupFile.swift
     settings:
       base:
@@ -85,6 +88,7 @@ targets:
     platform: macOS
     sources:
       - path: Extension
+      - path: Shared/AwakeTime.swift
       - path: Shared/DurableAppGroupFile.swift
       - path: Shared/ReadAheadDecision.swift
     settings:

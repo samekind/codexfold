@@ -112,7 +112,9 @@ func RenderLaunchdSupervisor(options Options) ([]byte, error) {
 		"fs", "supervise", "--apply",
 		"--resource", options.FSKitResource, "--mount", options.MountPoint,
 	}
-	return renderLaunchdJob(options.Label+".supervisor", launchdProgramArguments(options, arguments), options.StdoutPath, options.StderrPath, "Background"), nil
+	// Background would put it at the lowest CPU priority, where a busy machine
+	// keeps it from watching the mount at all.
+	return renderLaunchdJob(options.Label+".supervisor", launchdProgramArguments(options, arguments), options.StdoutPath, options.StderrPath, "Standard"), nil
 }
 
 func launchdProgramArguments(options Options, childArguments []string) []string {

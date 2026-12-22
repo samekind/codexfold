@@ -1676,7 +1676,7 @@ private final class CodexFoldVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWr
     private func ensureIO(
         _ item: CodexFoldItem,
         writable: Bool,
-        noLaterThan deadline: Date? = nil
+        noLaterThan deadline: AwakeDeadline? = nil
     ) throws -> CodexFoldIO {
         if let existing = item.io() {
             if existing.clientEpoch == client.currentEpoch, !writable || existing.writable {
@@ -1713,7 +1713,7 @@ private final class CodexFoldVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWr
         length: Int,
         into buffer: FSMutableFileDataBuffer
     ) throws -> Int {
-        var recoveryDeadline: Date?
+        var recoveryDeadline: AwakeDeadline?
         var attempts = 0
         while attempts < 8 {
             let io = try ensureIO(
@@ -1730,7 +1730,7 @@ private final class CodexFoldVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWr
                 )
             } catch {
                 guard isRecoverableBindingError(error) else { throw error }
-                let deadline = recoveryDeadline ?? Date().addingTimeInterval(frontendRecoveryTimeout)
+                let deadline = recoveryDeadline ?? .after(frontendRecoveryTimeout)
                 recoveryDeadline = deadline
                 try client.recover(
                     after: error,
@@ -1738,7 +1738,7 @@ private final class CodexFoldVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWr
                     noLaterThan: deadline
                 )
                 closeIO(item.removeIO(ifSame: io))
-                guard Date() <= deadline else { throw POSIXError(.ETIMEDOUT) }
+                guard !deadline.hasPassed else { throw POSIXError(.ETIMEDOUT) }
                 attempts += 1
             }
         }
@@ -1753,7 +1753,7 @@ private final class CodexFoldVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWr
         offset: Int64
     ) throws -> Int {
         guard !contents.isEmpty else { return 0 }
-        var recoveryDeadline: Date?
+        var recoveryDeadline: AwakeDeadline?
         var attempts = 0
 
         while attempts < 8 {
@@ -1777,7 +1777,7 @@ private final class CodexFoldVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWr
                 return count
             } catch {
                 guard isRecoverableBindingError(error) else { throw error }
-                let deadline = recoveryDeadline ?? Date().addingTimeInterval(frontendRecoveryTimeout)
+                let deadline = recoveryDeadline ?? .after(frontendRecoveryTimeout)
                 recoveryDeadline = deadline
                 try client.recover(
                     after: error,
@@ -1785,7 +1785,7 @@ private final class CodexFoldVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWr
                     noLaterThan: deadline
                 )
                 closeIO(item.removeIO(ifSame: io))
-                guard Date() <= deadline else { throw POSIXError(.ETIMEDOUT) }
+                guard !deadline.hasPassed else { throw POSIXError(.ETIMEDOUT) }
                 attempts += 1
             }
         }
