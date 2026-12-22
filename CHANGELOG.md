@@ -6,8 +6,50 @@ pre-1.0, so a minor version may contain compatibility changes.
 
 ## [Unreleased]
 
+### Added
+
+- The Linux archive can mount: it is built with FUSE3 support and loads
+  libfuse3 only when a mount starts. The Windows archive carries the WinFsp
+  mount, the tray, the folding service and the setup scripts.
+- `scripts/build-macos.sh` builds the helper and the signed App from source with
+  any paid Apple developer team. Teams other than the maintainer's get their own
+  identifiers, because Apple ties each one to the first team that registers it.
+- `<codex-home>/.codexfold-roots.json` lists the folders to fold. Without it they
+  are `sessions` and `archived_sessions`.
+- Files in any format fold. A format CodexFold has never seen is stored as
+  chunks of bytes; before, such a file stayed unfolded.
+- A Chinese README. Platform test evidence and the commands that work without
+  the mount moved to `docs/platform-status.md` and `docs/command-line.md`.
+
+### Fixed
+
+- Damaged records in folded sessions. macOS writes whole pages. When a folded
+  file ended exactly on a 16 KiB page boundary and that page was sent again, it
+  consisted of complete JSON lines starting at the last append offset. The write
+  path took it for an append with a stale offset and put it at the end of the
+  file, and the next record was written on top of it. Unfolded files had a guess
+  of their own, which held appends in memory and dropped them at fsync when they
+  were not complete JSON lines. Every write now goes to the offset it came with.
+- Starting the service no longer checks session files or rewrites them. Repair
+  runs only through `fs validate-native --repair`.
+- The "backend is recovering" alerts on a busy or sleeping Mac. The supervisor
+  ran at the lowest CPU priority with a two-second limit, and 280 of 287 reports
+  in one week came while files were being served normally. Running out of time
+  now counts only after ten seconds in a row, time asleep does not count, and
+  the supervisor runs at normal priority.
+
 ### Changed
 
+- CodexFold no longer keeps triggers in Codex's database. The service removes
+  the two that earlier versions added. Paths Codex saved inside the mount keep
+  working after deactivation, through links left in its place.
+- Folded sessions open about four times faster. On real sessions of 20–200 MB an
+  open went from 9.2 ms to 2.3 ms (median), and the first and last 64 KiB from
+  13 and 9.7 ms to about 1 ms. Read leases no longer flush the disk, a first read
+  fetches what was asked for instead of a 12 MiB block, and large reads decode
+  in parallel.
+- Folded files no longer hand the macOS extension a shared read window. Earlier
+  extensions keep working with the new service.
 - The service no longer redoes its whole store every few seconds when
   nothing changed. On a machine with 2,766 managed sessions and 1,521
   deleted ones, the daemon spent 21–28 s of CPU per minute while Codex was

@@ -4,189 +4,115 @@
 [![Release](https://img.shields.io/github/v/release/samekind/codexfold?include_prereleases)](https://github.com/samekind/codexfold/releases)
 [![License](https://img.shields.io/github/license/samekind/codexfold)](LICENSE)
 
-CodexFold is an unofficial, local-first tool for measuring, deduplicating, storing, and restoring Codex session rollouts.
+English · [简体中文](README.zh-CN.md)
 
-It finds exact duplicate raw JSON string tokens, complete JSONL records, and content-defined chunks. Folded rollouts use a shared SHA-256/zstd object store and a versioned manifest. Every restore must match the original byte count and SHA-256.
+Codex keeps every session as a log, and the same instructions, files and tool output end up in log after log. CodexFold stores each repeated piece once and gives Codex every file back, byte for byte, at the path it already uses.
 
 > CodexFold is an independent community project and is not affiliated with or endorsed by OpenAI.
 
-## Current Status
+## What it saves
 
-`v0.4.0-beta.3` is the current `fs-engine-preview`. Each folded file now has its own identity: CodexFold finds a folded file through its own namespace instead of following Codex's thread index, so compaction, edits, reverts and forks no longer move folded history onto Codex's new files. It also folds the `.jsonl.zst` files Codex now compresses idle rollouts into, keeps folding on a nearly full disk, and removes old pack generations while Codex has folded threads open. It builds on the self-unblocking reclamation and `fs service update-daemon-live` of `v0.4.0-beta.2`, the measured batch sizing of `v0.4.0-beta.1`, and the Pack V3 storage and Pack-only recovery of `v0.3.0-beta.2`.
+On the maintainer's Mac, 115.0 GB of session content takes 32.6 GB of disk, 72% less (December 22, 2026).
 
-Client version and build identity are diagnostic metadata only. Unknown or newly updated Codex clients do not pause enrollment, change session routes, or force native materialization; runtime safety is enforced by writer probes, exact-byte verification, mount health, storage budgets, journal recovery, and filesystem semantics.
+Codex already compresses sessions that have been idle for a week. CodexFold goes further because it also finds what different sessions have in common. For the same 3,280 idle sessions:
 
-The requirements and release gates for normal JSONL paths backed transparently by shared storage are defined in [the transparent filesystem product contract](docs/superpowers/specs/2026-07-11-transparent-session-filesystem-design.md). No release may claim `随点随开`, transparent session access, or production-ready virtual sessions before the platform-specific gates in that contract pass.
+| | Size |
+|---|---|
+| Original logs | 52.1 GB |
+| Compressed by Codex | 18.2 GB |
+| Stored by CodexFold | 12.5 GB |
 
-| Platform | Adapter | Evidence in current source | Readiness |
-|---|---|---|---|
-| macOS 27 | Apple-native Swift FSKit | Historical signed build 102 real-client and native-mount matrix; current worktree requalification is partial | `fs-engine-preview` |
-| Linux | FUSE3 | Real unprivileged mount, mutation, remount, recovery, performance, and user-service lifecycle | Preview; real Codex client validation remains incomplete |
-| Windows | WinFsp, SCM services and native WebView2 tray | Complete local-copy Codex app-server lifecycle, exact-byte restart, persistent worker and guarded live engine replacement on an isolated mount | Tested preview flows; Desktop GUI, reboot and SYSTEM engine-split qualification remain incomplete |
+How much you save depends on how much your sessions repeat. Forks and subagents repeat the most.
 
-The transparent filesystem preview has these explicit boundaries:
+## How it works
 
-- macOS now targets an Apple-native Swift FSKit extension connected over a versioned Unix-domain-socket protocol to the Go CodexFold daemon. The signed 2026-07-23 build 102 App/extension and its then-current helper historically passed the isolated mounted-operation, exact-byte, cache-coherency, performance, crash/host-restart, rollback, and real Codex CLI/Desktop matrix. That evidence does not automatically transfer to the current worktree candidate.
-- FSKit source metadata is `0.4.0 (116)`. Dated local reports below identify the exact installed helper/UI subsets and their checks; historical build 102 client evidence does not automatically qualify the complete combined source.
-- The earlier synchronous FUSE-T NFS route remains historical validation evidence and a development fallback only. FUSE-T's third-party FSKit backend remains rejected after deterministic byte-loss and cache-invalidation failures; it is not the Apple-native FSKit implementation in this repository.
-- Linux FUSE3 has real unprivileged read, append, copy-on-write, truncate, archive rename, crash recovery, remount, performance, and `systemd --user` lifecycle evidence.
-- The Windows contributor reports complete local-copy tests with Codex 0.159.2 app-server: resume, history reads, recorder writes, fork, archive/unarchive of a compressed thread, and a separate managed deletion with physical purge. SCM stop/start preserves exact bytes and client access. A persistent SCM folding worker supports pause/resume and fresh progress; the native tray adds policy controls, 30-day aggregate history, incident details and JSON diagnostics. An isolated real WinFsp mount passed storage-engine replacement and failed-candidate rollback while preserving the frontend PID and mount nonce. A legacy installation needs one offline upgrade to enable that split. The full Desktop GUI, reboot/power loss and SYSTEM engine-split qualification remain unverified. See the [Windows preview guide](docs/windows-preview.md) for that tested revision and its limits; the combined source still needs its own target-machine checks.
-- Production routing remains opt-in. The dated macOS reports below record authorized local helper/UI updates, real mounted checks and continuity observations. The complete combined macOS/Windows source is not installed by this integration, and those subset observations do not establish a new combined-binary Desktop or fault-recovery result.
-- CodexFold recovery operates only on CodexFold-owned components. It never quits, restarts, signals, or reopens a running Codex process. On macOS the backend, supervisor, and incident helper are resident; the menu-bar App is restarted after a crash but an explicit user Quit remains a quit.
-- The native macOS menu-bar App shows current health, measured space saved, current read/write speed, compact trends, selectable 1-hour/24-hour/7-day/30-day history, and the timeline of failures that lasted at least ten seconds. A standalone menu-bar launch that has never observed or registered the file-service runtime shows an unconnected state instead of reporting a critical incident. History stores only timestamps, health, counts, byte totals, and aggregate transfer rates, never session content.
-- This source integration does not install, stop, restart or signal the running CodexFold service, FSKit App/extension or Codex clients. Production installation and lifecycle actions remain separate, explicitly authorized operations.
+CodexFold runs a small filesystem on your machine and puts Codex's session folders on it. Codex reads and writes the same paths as before. In the background, files that have been left alone for an hour are split up, checked, and stored without the repeats.
 
-See [the Linux FUSE3 validation](docs/validation-linux-fuse3.md) and [the macOS canary validation](docs/validation-macos-canary.md) for the evidence boundary. The default build remains storage-only; platform mounts require explicit build tags and installed host prerequisites.
+- **A file is only bytes.** CodexFold never decides anything from a file's name, format or contents, or from Codex's database. A format it has never seen folds like any other, so a Codex update does not need a CodexFold update.
+- **Every fold is proven before anything is removed.** The old copy goes only after the stored one has rebuilt the whole file with the same length and SHA-256.
+- **Writes land exactly where Codex put them.** New turns are added next to the folded part, so opening an old session does not unfold it.
+- **Everything stays on your machine.** No network calls, telemetry, uploads or model requests.
 
-### Unreleased local fixes
-
-Development since the release adds foreground-priority storage access,
-durable backup/replacement names, isolated deletion cleanup, native-rollout
-repair, bounded transport health checks, disk-full append recovery and quiet
-macOS system notifications. These changes are not in the published archives.
-The dated [replacement compatibility](docs/rebind-compatibility-2026-10-16.md),
-[incident recovery](docs/incident-recovery-fix-2026-10-16.md), and
-[notification and disk-space](docs/notification-space-safety-fix-2026-10-17.md)
-reports distinguish the exact locally installed subsets from the complete
-development source. Combining those changes does not by itself validate a new
-production binary; this source update does not reinstall the running service.
-The [Windows integration record](docs/windows-integration-2026-10-18.md) describes
-how the local fixes and Windows preview are combined without dropping either.
+Opening a folded session takes about 2 ms, and its first 64 KiB about 1 ms more (sessions of 20–200 MB, measured on an M4 Pro Mac).
 
 ## Install
 
-Install the versioned preview with Go:
+CodexFold is a preview. Keep a backup of `~/.codex` when you try it for the first time.
+
+### Linux
+
+Needs Go, FUSE3 and a systemd user session. Tested on Ubuntu 22.04 and Debian 12.
+
+```bash
+sudo apt install fuse3 libfuse3-dev gcc    # Fedora: fuse3 fuse3-devel gcc
+CGO_ENABLED=1 go install -tags "fuse fuse3" github.com/samekind/codexfold/cmd/codexfold@main
+```
+
+Close Codex, then:
+
+```bash
+codexfold fs service install --apply --canonical-namespace
+codexfold fs namespace activate --apply
+```
+
+### macOS
+
+Needs macOS 27 and Xcode 27. Apple only lets members of the paid Apple Developer Program sign a filesystem extension, so building it yourself needs a paid account that Xcode is signed in to.
+
+```bash
+git clone https://github.com/samekind/codexfold && cd codexfold
+./scripts/build-macos.sh
+```
+
+The script prints the install command. Run it. If macOS asks, turn on CodexFold in **System Settings > General > Login Items & Extensions**. Then close Codex and run:
+
+```bash
+"$HOME/Library/Application Support/CodexFold/codexfold" fs namespace activate --apply
+```
+
+The menu bar shows the state of the service, the space saved, and the folding settings.
+
+### Windows
+
+Needs [WinFsp](https://winfsp.dev), the WebView2 runtime and an NTFS drive. Follow the [Windows guide](docs/windows-preview.md); it also covers going back to ordinary folders.
+
+### Without the mount
+
+The analysis, fold and restore commands work on ordinary files on every platform. The latest prerelease has archives, or install it with Go:
 
 ```bash
 go install github.com/samekind/codexfold/cmd/codexfold@v0.4.0-beta.3
-codexfold --version
 ```
 
-The [GitHub Release](https://github.com/samekind/codexfold/releases/tag/v0.4.0-beta.3) provides checksum-covered default CLI archives for macOS, Linux, and Windows on `amd64` and `arm64`. These archives expose the local storage and recovery command surface; they do not contain a generally signed macOS FSKit App.
+See [using CodexFold without the mount](docs/command-line.md).
 
-The FSKit App under `platform/darwin/fskit` currently requires Xcode 27, XcodeGen, an eligible Apple development team, and source signing. The validated App uses a maintainer Apple Development identity and is neither Developer ID distributed nor notarized for general installation. Follow the [maintainer guide](docs/maintainer-guide.md) and use only an isolated Codex home until the product contract permits production promotion.
+## Turn it off
 
-## Analyze
-
-Scan selected sessions or the complete Codex home:
+Close Codex first. The first command writes every folded file back in full, so the disk needs room for the original size.
 
 ```bash
-codexfold scan <session-id> --layers field,record,cdc
-codexfold scan --all --layers field
+codexfold fs restore-all --apply
+codexfold fs service stop --apply
+codexfold fs namespace deactivate --apply
 ```
 
-Keep a persistent index and only process unchanged or append-only rollouts:
+Your session folders are ordinary folders again. Paths Codex saved while CodexFold was on keep working.
 
-```bash
-codexfold scan --all \
-  --layers field,record,cdc \
-  --index ~/.codex/codexfold-scan.sqlite \
-  --incremental
+## Fold other folders
+
+CodexFold folds `sessions` and `archived_sessions`. If Codex starts using other folders in its home, list all of them in `~/.codex/.codexfold-roots.json`:
+
+```json
+{"roots": [{"name": "sessions"}, {"name": "archived_sessions", "archived": true}]}
 ```
 
-Unchanged files are skipped. Field and record observations continue from the previous complete JSONL boundary. CDC observations are rebuilt for an appended file so the result stays identical to a full scan. Truncation, rewrite, partial-record continuation, and scan-setting changes require `--overwrite-index`.
+## Known limits
 
-## Fold And Restore
+- It is a preview on every platform. [Platform status](docs/platform-status.md) lists what has and has not been tested.
+- There is no notarized macOS download yet.
+- On Windows, the full desktop flow, reboots and power loss are untested, and sessions Codex has already compressed are not folded.
+- The Codex app's storage page skips linked folders, so it does not count sessions while CodexFold is on.
 
-Preview a fold without writing anything:
+## Documentation
 
-```bash
-codexfold fold <session-id>
-```
-
-Create objects and a manifest, then verify all stored objects:
-
-```bash
-codexfold fold <session-id> --apply
-codexfold doctor
-```
-
-Restore to another path or materialize at the original rollout path:
-
-```bash
-codexfold unfold <session-id> --to /path/to/restored.jsonl
-codexfold materialize <session-id>
-```
-
-Source removal is never implicit. It requires `--apply --remove-source`; removing a non-archived rollout additionally requires `--allow-active`. CodexFold verifies current source bytes, stored reconstruction, byte count, and SHA-256 before removal.
-
-## Exact Containment
-
-Check whether one session's raw JSONL record sequence occurs contiguously inside another:
-
-```bash
-codexfold contains <contained-session-id> <container-session-id>
-```
-
-The first `session_meta` record is ignored by default because fork metadata differs. A candidate hash match is verified again with a direct byte-range comparison. This command reports evidence only; it does not delete either session. Fork ancestry alone is not containment evidence.
-
-Remove an archived session only after containment and recovery proofs pass:
-
-```bash
-codexfold remove-contained <contained-session-id> <container-session-id>
-codexfold remove-contained <contained-session-id> <container-session-id> --apply
-codexfold remove-contained recover <contained-session-id> --apply
-```
-
-The first command is proof-only. `--apply` additionally requires an existing verified fold, a current source SHA-256 match, a successful temporary unfold, and repeated native-writer checks. It hashes the source again immediately before isolating it, records each durable removal phase, removes the archived thread and associated local state in one SQLite transaction, cleans exact thread-ID references from the latest Codex global state, revalidates the isolated bytes again, and only then deletes that exact file. A tombstone and fold manifest remain for byte-level recovery. If the process stops at any point, `recover --apply` uses the retained database, tombstone, fold, original path, and pending path state to finish or roll back without guessing. Changed or ambiguous files are preserved.
-
-## Fork Families And Archival
-
-Inspect the explicit Codex spawn graph and compare two selected rollouts without mutation:
-
-```bash
-codexfold fork-family show <session-id>
-codexfold fork-family compare <left-session-id> <right-session-id>
-```
-
-The report keeps graph ancestry separate from exact content evidence. It can identify identical applicable records, complete containment, shared prefixes with independent tails, other exact shared records, or an unknown relationship. It never labels a branch useless from ancestry, age, title, or size.
-
-Preview and explicitly archive one active session:
-
-```bash
-codexfold archive <session-id>
-codexfold archive <session-id> --apply
-codexfold archive recover <session-id> --apply
-```
-
-Archive is dry-run-first and preserves the rollout bytes. Apply requires the native writer probe, revalidates the selected SQLite route and complete source SHA-256, moves the rollout to Codex's flat `archived_sessions` path, and updates the official archive fields in one guarded transaction. A durable journal supports deterministic recovery if file and database commit acknowledgement are interrupted. Archive never deletes a session; exact-contained deletion remains the separate archived-only `remove-contained` operation.
-
-## Maintenance
-
-Verify every manifest and referenced object:
-
-```bash
-codexfold doctor
-```
-
-Preview and remove unreferenced objects:
-
-```bash
-codexfold gc
-codexfold gc --apply
-```
-
-## Safety Model
-
-- No network calls, telemetry, uploads, or model requests.
-- Equality means exact source bytes, not semantic similarity.
-- Scan never changes rollout files or Codex state.
-- `fold`, `gc`, and source removal are dry-run or guarded by explicit apply flags.
-- A changing rollout cannot commit a fold manifest.
-- Objects and manifests are written through temporary files and committed atomically.
-- Restore writes to a temporary file, verifies the complete SHA-256, then atomically replaces the target.
-- Existing indexes, manifests, and restore targets are never replaced without an explicit overwrite flag.
-- Contained-session removal is archived-only, proof-first, transaction-guarded, and retains recovery evidence.
-- Fork-family reporting is evidence-only, archive is explicit and recoverable, and neither operation triggers deletion.
-- A canonical `unlink` of a managed session is true deletion, but its physical removal requires the version-3 durable purge receipt and exact locked revalidation described by the product contract. An unmanaged native passthrough file keeps normal filesystem unlink behavior. Archive/unarchive rename never supplies managed deletion authority, and unknown or unproved nonempty managed content is retained and reported.
-
-## Development
-
-```bash
-./scripts/test-cross-platform.sh
-./scripts/test-native-fskit-cache.sh # macOS FSKit changes
-./scripts/check-release.sh
-git diff --check
-```
-
-See the [changelog](CHANGELOG.md), [v0.4.0-beta.3 release notes](docs/releases/v0.4.0-beta.3.md), [architecture](docs/design.md), [Fold V1 format](docs/fold-v1.md), [v0.2 validation](docs/validation-v0.2.md), [transparent filesystem product contract](docs/superpowers/specs/2026-07-11-transparent-session-filesystem-design.md), and [maintainer guide](docs/maintainer-guide.md).
+[Changelog](CHANGELOG.md) · [Architecture](docs/design.md) · [Pack format](docs/pack-v3.md) · [Fold format](docs/fold-v1.md) · [Command line](docs/command-line.md) · [Platform status](docs/platform-status.md) · [Maintainer guide](docs/maintainer-guide.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)

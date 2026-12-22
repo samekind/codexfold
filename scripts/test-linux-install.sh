@@ -98,5 +98,7 @@ step "uninstall"
 "$codexfold" fs namespace deactivate --apply
 [[ -d "$CODEX_HOME/sessions" && ! -L "$CODEX_HOME/sessions" ]]
 same
+# Codex may have saved paths inside the mount; they have to stay readable.
+cmp "$expected/$one" "$CODEX_HOME/fold-fs/$one"
 
 printf '\nlinux install: PASS\n'
